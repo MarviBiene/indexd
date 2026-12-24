@@ -118,7 +118,7 @@ type (
 		UpdateAppConnectKey(context.Context, accounts.AppConnectKeyRequest) (accounts.ConnectKey, error)
 		DeleteAppConnectKey(context.Context, string) error
 		AppConnectKey(ctx context.Context, key string) (accounts.ConnectKey, error)
-		AppConnectKeys(ctx context.Context, offset, limit int) ([]accounts.ConnectKey, error)
+		AppConnectKeys(ctx context.Context, offset, limit int, opts ...accounts.QueryConnectKeysOpt) ([]accounts.ConnectKey, error)
 		AddPreAuthorizedKey(context.Context, accounts.PreAuthorizedKeyRequest) (accounts.PreAuthorizedKey, error)
 		DeletePreAuthorizedKey(context.Context, types.PublicKey) error
 		PreAuthorizedKey(context.Context, types.PublicKey) (accounts.PreAuthorizedKey, error)
@@ -137,13 +137,15 @@ type (
 
 	// SlabManager defines the slab-related interface used by the admin API.
 	SlabManager interface {
-		DeleteObject(ctx context.Context, account proto.Account, objectKey types.Hash256) error
+		DeleteSlabObject(ctx context.Context, obj slabs.SlabObject) error
+		ObjectAccounts(ctx context.Context, objectKey types.Hash256, offset, limit int) ([]slabs.ObjectAccount, error)
 		ObjectStats() (slabs.ObjectStats, error)
 		ObjectsForSlab(slabID slabs.SlabID) ([]slabs.SlabObject, error)
+		PinnedObjectSlabs(ctx context.Context, objectKey types.Hash256) ([]slabs.SlabSlice, error)
 		PruneSlabs(ctx context.Context, account proto.Account, cutoff time.Time) error
 		SectorStats() (slabs.SectorsStats, error)
 
-		BlockObject(ctx context.Context, objectKey types.Hash256, reason string) error
+		BlockObject(ctx context.Context, objectKey types.Hash256, reason string, preserveUntil *time.Time) error
 		UnblockObject(ctx context.Context, objectKey types.Hash256) error
 		BlockedObject(ctx context.Context, objectKey types.Hash256) (slabs.BlockedObject, error)
 		BlockedObjects(ctx context.Context, offset, limit int) ([]slabs.BlockedObject, error)
@@ -267,6 +269,10 @@ func NewAPI(chain ChainManager, accounts Accounts, contracts ContractManager, ho
 		"PUT    /hosts/blocklist":          a.handlePUTHostsBlocklist,
 		"DELETE /hosts/blocklist/:hostkey": a.handleDELETEHostsBlocklist,
 		"POST   /hosts/scan":               a.handlePOSTHostsScan,
+
+		// object endpoints
+		"GET /object/:objectkey/accounts": a.handleGETObjectAccounts,
+		"GET /object/:objectkey/slabs":    a.handleGETObjectSlabs,
 
 		// object blocklist endpoints
 		"GET    /objects/blocklist":            a.handleGETObjectsBlocklist,
@@ -395,7 +401,7 @@ func (a *admin) handleDELETESlab(jc jape.Context) {
 
 	// delete each object
 	for _, obj := range objects {
-		err := a.slabs.DeleteObject(jc.Request.Context(), obj.Account, obj.ObjectID)
+		err := a.slabs.DeleteSlabObject(jc.Request.Context(), obj)
 		if errors.Is(err, slabs.ErrObjectNotFound) {
 			continue
 		} else if err != nil {
@@ -445,7 +451,16 @@ func (a *admin) handleGETAppConnectKeys(jc jape.Context) {
 		return
 	}
 
-	keys, err := a.accounts.AppConnectKeys(jc.Request.Context(), offset, limit)
+	var exceedsQuota bool
+	if jc.DecodeForm("exceedsquota", &exceedsQuota) != nil {
+		return
+	}
+	var opts []accounts.QueryConnectKeysOpt
+	if exceedsQuota {
+		opts = append(opts, accounts.WithExceedsQuota())
+	}
+
+	keys, err := a.accounts.AppConnectKeys(jc.Request.Context(), offset, limit, opts...)
 	if jc.Check("failed to get app connect keys", err) != nil {
 		return
 	}
@@ -727,13 +742,23 @@ func (a *admin) handleGETAccounts(jc jape.Context) {
 	if !ok {
 		return
 	}
+	sorts, ok := api.ParseSortOptions(jc)
+	if !ok {
+		return
+	}
 	var opts []accounts.QueryAccountsOpt
 	if connectKey := jc.Request.FormValue("connectkey"); connectKey != "" {
 		opts = append(opts, accounts.WithConnectKey(connectKey))
 	}
+	for _, sort := range sorts {
+		opts = append(opts, accounts.WithSorting(sort.Field, sort.Descending))
+	}
 
 	accs, err := a.accounts.Accounts(jc.Request.Context(), offset, limit, opts...)
-	if errors.Is(err, accounts.ErrKeyNotFound) {
+	if errors.Is(err, accounts.ErrInvalidSortField) {
+		jc.Error(err, http.StatusBadRequest)
+		return
+	} else if errors.Is(err, accounts.ErrKeyNotFound) {
 		// cast needed or empty response will be written
 		jc.Encode([]accounts.Account(nil))
 		return
@@ -789,10 +814,13 @@ func (a *admin) handlePATCHAccount(jc jape.Context) {
 		return
 	}
 	err := a.accounts.UpdateAccount(jc.Request.Context(), ak, req)
-	if errors.Is(err, accounts.ErrNotFound) {
+	if errors.Is(err, accounts.ErrInvalidRequest) {
+		jc.Error(err, http.StatusBadRequest)
+		return
+	} else if errors.Is(err, accounts.ErrNotFound) {
 		jc.Error(err, http.StatusNotFound)
 		return
-	} else if jc.Check("failed to update max pinned data", err) != nil {
+	} else if jc.Check("failed to update account", err) != nil {
 		return
 	}
 }
@@ -1215,6 +1243,42 @@ func (a *admin) handleDELETEHostsBlocklist(jc jape.Context) {
 	jc.Encode(nil)
 }
 
+func (a *admin) handleGETObjectAccounts(jc jape.Context) {
+	var objectKey types.Hash256
+	if jc.DecodeParam("objectkey", &objectKey) != nil {
+		return
+	}
+	offset, limit, ok := api.ParseOffsetLimit(jc)
+	if !ok {
+		return
+	}
+	objectAccounts, err := a.slabs.ObjectAccounts(jc.Request.Context(), objectKey, offset, limit)
+	if errors.Is(err, slabs.ErrObjectNotFound) {
+		jc.Error(err, http.StatusNotFound)
+		return
+	} else if jc.Check("failed to get object accounts", err) != nil {
+		return
+	}
+	jc.Encode(objectAccounts)
+}
+
+func (a *admin) handleGETObjectSlabs(jc jape.Context) {
+	var objectKey types.Hash256
+	if jc.DecodeParam("objectkey", &objectKey) != nil {
+		return
+	}
+	objectSlabs, err := a.slabs.PinnedObjectSlabs(jc.Request.Context(), objectKey)
+	if errors.Is(err, slabs.ErrObjectNotFound) {
+		jc.Error(err, http.StatusNotFound)
+		return
+	} else if jc.Check("failed to get object slabs", err) != nil {
+		return
+	}
+	// log reads since blocked objects are included
+	a.log.Info("serving slab slices of object", zap.Stringer("objectKey", objectKey))
+	jc.Encode(ObjectSlabsResponse{Slabs: objectSlabs})
+}
+
 func (a *admin) handleGETObjectsBlocklist(jc jape.Context) {
 	offset, limit, ok := api.ParseOffsetLimit(jc)
 	if !ok {
@@ -1236,7 +1300,7 @@ func (a *admin) handlePUTObjectsBlocklist(jc jape.Context) {
 	if jc.Decode(&req) != nil {
 		return
 	}
-	if jc.Check("failed to add object to blocklist", a.slabs.BlockObject(jc.Request.Context(), objectKey, req.Reason)) != nil {
+	if jc.Check("failed to add object to blocklist", a.slabs.BlockObject(jc.Request.Context(), objectKey, req.Reason, req.PreserveUntil)) != nil {
 		return
 	}
 	jc.Encode(nil)

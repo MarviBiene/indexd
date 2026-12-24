@@ -75,3 +75,32 @@ WHERE contract_id IN (SELECT contract_id FROM restored)`)
 	log.Info("released legacy usability blocks", zap.Int64("hosts", releasedHosts), zap.Int64("contracts", res.RowsAffected()))
 	return nil
 }
+
+// Keep fork-only schema additions independent of Foundation version numbers.
+func ensurePriceQuarantine(ctx context.Context, tx *txn, log *zap.Logger) error {
+	var exists bool
+	err := tx.QueryRow(ctx, `SELECT EXISTS (
+		SELECT 1 FROM pg_attribute WHERE attrelid = 'hosts'::regclass
+		AND attname = 'price_quarantine_since' AND NOT attisdropped
+	)`).Scan(&exists)
+	if err != nil || exists {
+		return err
+	}
+	if _, err = tx.Exec(ctx, `
+ALTER TABLE hosts
+ADD COLUMN price_quarantine_since TIMESTAMP WITH TIME ZONE,
+ADD COLUMN price_recovery_scans SMALLINT NOT NULL DEFAULT 0 CHECK (price_recovery_scans >= 0)`); err != nil {
+		return fmt.Errorf("failed to create price quarantine fields: %w", err)
+	}
+	if err := restoreLegacyUsabilityBlocks(ctx, tx, log); err != nil {
+		return err
+	}
+	// Initial states are based on cached host prices. Recovered hosts
+	// require two successful scans before becoming writable again.
+	_, err = tx.Exec(ctx, `
+UPDATE hosts
+SET price_quarantine_since = NOW(), price_recovery_scans = 0
+FROM global_settings AS globals
+WHERE hosts.last_successful_scan IS NOT NULL AND (`+sqlHostOverPrice+`)`)
+	return err
+}

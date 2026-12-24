@@ -3,6 +3,7 @@ package postgres
 import (
 	"errors"
 	"math"
+	"reflect"
 	"slices"
 	"testing"
 	"time"
@@ -28,11 +29,11 @@ func TestBlocklist(t *testing.T) {
 
 	// a key does not have to reference an existing object
 	for _, key := range keys[:2] {
-		if err := store.BlockObject(key, "dmca-1"); err != nil {
+		if err := store.BlockObject(key, "dmca-1", nil); err != nil {
 			t.Fatal(err)
 		}
 	}
-	if err := store.BlockObject(keys[2], "dmca-2"); err != nil {
+	if err := store.BlockObject(keys[2], "dmca-2", nil); err != nil {
 		t.Fatal(err)
 	}
 
@@ -50,7 +51,7 @@ func TestBlocklist(t *testing.T) {
 	}
 
 	// blocking an already blocked key updates its reason
-	if err := store.BlockObject(keys[0], "dmca-3"); err != nil {
+	if err := store.BlockObject(keys[0], "dmca-3", nil); err != nil {
 		t.Fatal(err)
 	} else if blocked, err := store.BlockedObject(keys[0]); err != nil {
 		t.Fatal(err)
@@ -105,15 +106,21 @@ func TestBlockedObjectAccess(t *testing.T) {
 		t.Fatal(err)
 	} else if _, err := store.SharedObject(key); err != nil {
 		t.Fatal(err)
+	} else if page, err := store.ObjectSlabs(acc, key, 0, 10); err != nil {
+		t.Fatal(err)
+	} else if len(page) == 0 {
+		t.Fatal("expected the object's slabs")
 	}
 
-	if err := store.BlockObject(key, "dmca"); err != nil {
+	if err := store.BlockObject(key, "dmca", nil); err != nil {
 		t.Fatal(err)
 	}
 
 	if _, err := store.Object(acc, key); !errors.Is(err, slabs.ErrObjectBlocked) {
 		t.Fatalf("expected ErrObjectBlocked, got %v", err)
 	} else if _, err := store.SharedObject(key); !errors.Is(err, slabs.ErrObjectBlocked) {
+		t.Fatalf("expected ErrObjectBlocked, got %v", err)
+	} else if _, err := store.ObjectSlabs(acc, key, 0, 10); !errors.Is(err, slabs.ErrObjectBlocked) {
 		t.Fatalf("expected ErrObjectBlocked, got %v", err)
 	}
 
@@ -134,6 +141,10 @@ func TestBlockedObjectAccess(t *testing.T) {
 		t.Fatal(err)
 	} else if got.ID() != key {
 		t.Fatalf("expected object %v, got %v", key, got.ID())
+	} else if page, err := store.ObjectSlabs(acc, key, 0, 10); err != nil {
+		t.Fatal(err)
+	} else if !reflect.DeepEqual(page, got.Slabs) {
+		t.Fatalf("expected slabs %+v, got %+v", got.Slabs, page)
 	}
 }
 
@@ -151,7 +162,8 @@ func TestBlockedObjectsHiddenFromListing(t *testing.T) {
 		objs[i] = store.pinTestObject(t, acc, hk)
 	}
 
-	// listAll publishes pending events and pages through them two at a time
+	// listAll publishes pending events and pages through them two at a time,
+	// asserting the listing without slabs selects the same events
 	listAll := func() []slabs.ObjectEvent {
 		t.Helper()
 		store.publishEvents(t)
@@ -162,7 +174,19 @@ func TestBlockedObjectsHiddenFromListing(t *testing.T) {
 			events, err := store.ListObjects(acc, cursor, 2)
 			if err != nil {
 				t.Fatal(err)
-			} else if len(events) == 0 {
+			}
+			withoutSlabs, err := store.ListObjectsWithoutSlabs(acc, cursor, 2)
+			if err != nil {
+				t.Fatal(err)
+			} else if len(withoutSlabs) != len(events) {
+				t.Fatalf("expected %d object events, got %d", len(events), len(withoutSlabs))
+			}
+			for i, event := range withoutSlabs {
+				if event.Key != events[i].Key {
+					t.Fatalf("expected object key %v, got %v", events[i].Key, event.Key)
+				}
+			}
+			if len(events) == 0 {
 				return all
 			}
 			all = append(all, events...)
@@ -184,7 +208,7 @@ func TestBlockedObjectsHiddenFromListing(t *testing.T) {
 	// return an empty page and stop a paginating client early
 	blocked := []types.Hash256{objs[1].ID(), objs[2].ID(), objs[3].ID()}
 	for _, key := range blocked {
-		if err := store.BlockObject(key, "dmca"); err != nil {
+		if err := store.BlockObject(key, "dmca", nil); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -242,7 +266,7 @@ func TestUnblockObjectVisibleToLiveCursor(t *testing.T) {
 		blocked, live = secondID, firstID
 	}
 
-	if err := store.BlockObject(blocked, "dmca"); err != nil {
+	if err := store.BlockObject(blocked, "dmca", nil); err != nil {
 		t.Fatal(err)
 	}
 
@@ -279,6 +303,29 @@ func TestBlockedSharedObjects(t *testing.T) {
 
 	sharingKey := store.addTestSharingKey(t, acc, "share")
 
+	// listAll lists all of the sharing key's objects, asserting the listing
+	// without slabs selects the same objects
+	listAll := func() []slabs.SealedObject {
+		t.Helper()
+
+		objects, err := store.SharedObjects(sharingKey, 0, math.MaxInt16)
+		if err != nil {
+			t.Fatal(err)
+		}
+		withoutSlabs, err := store.SharedObjectsWithoutSlabs(sharingKey, 0, math.MaxInt16)
+		if err != nil {
+			t.Fatal(err)
+		} else if len(withoutSlabs) != len(objects) {
+			t.Fatalf("expected %d shared objects, got %d", len(objects), len(withoutSlabs))
+		}
+		for i, obj := range withoutSlabs {
+			if obj.ObjectID != objects[i].ID() {
+				t.Fatalf("expected object ID %v, got %v", objects[i].ID(), obj.ObjectID)
+			}
+		}
+		return objects
+	}
+
 	const n = 4
 	objs := make([]slabs.SealedObject, n)
 	for i := range objs {
@@ -293,7 +340,7 @@ func TestBlockedSharedObjects(t *testing.T) {
 	total := key
 
 	blockedKey := objs[0].ID()
-	if err := store.BlockObject(blockedKey, "dmca"); err != nil {
+	if err := store.BlockObject(blockedKey, "dmca", nil); err != nil {
 		t.Fatal(err)
 	}
 
@@ -311,13 +358,13 @@ func TestBlockedSharedObjects(t *testing.T) {
 	}
 
 	// paging to the end returns one object fewer than before
-	if shared, err := store.SharedObjects(sharingKey, 0, math.MaxInt16); err != nil {
-		t.Fatal(err)
-	} else if len(shared) != n-1 {
+	if shared := listAll(); len(shared) != n-1 {
 		t.Fatalf("expected %d shared objects, got %d", n-1, len(shared))
 	}
 
 	if _, err := store.SharingKeyObject(sharingKey, blockedKey); !errors.Is(err, slabs.ErrObjectBlocked) {
+		t.Fatalf("expected ErrObjectBlocked, got %v", err)
+	} else if _, err := store.SharingKeyObjectSlabs(sharingKey, blockedKey, 0, 10); !errors.Is(err, slabs.ErrObjectBlocked) {
 		t.Fatalf("expected ErrObjectBlocked, got %v", err)
 	}
 
@@ -335,12 +382,126 @@ func TestBlockedSharedObjects(t *testing.T) {
 	// blocking does not touch the key's totals
 	assertKeyTotals(t, store, sharingKey, total.ObjectCount, total.ObjectSize, total.PinnedData, total.PinnedSize)
 
-	// unblocking restores the listing
+	// unblocking restores the listing and the object's slabs
 	if err := store.UnblockObject(blockedKey); err != nil {
 		t.Fatal(err)
-	} else if shared, err := store.SharedObjects(sharingKey, 0, math.MaxInt16); err != nil {
-		t.Fatal(err)
-	} else if len(shared) != n {
+	} else if shared := listAll(); len(shared) != n {
 		t.Fatalf("expected %d shared objects, got %d", n, len(shared))
+	} else if page, err := store.SharingKeyObjectSlabs(sharingKey, blockedKey, 0, 10); err != nil {
+		t.Fatal(err)
+	} else if slabs.ObjectID(page) != blockedKey {
+		t.Fatalf("expected the object's slabs, got %+v", page)
 	}
+}
+
+// expirePreservationHold moves the preservation hold on the given object key
+// into the past.
+func (s *Store) expirePreservationHold(t testing.TB, objectKey types.Hash256) {
+	t.Helper()
+	if _, err := s.pool.Exec(t.Context(), `UPDATE blocked_objects SET preserve_until = $1 WHERE object_key = $2`, time.Now().Add(-time.Second), sqlHash256(objectKey)); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestBlocklistPreservationHold(t *testing.T) {
+	store := initPostgres(t, zap.NewNop())
+
+	key := frand.Entropy256()
+	assertPreserveUntil := func(want *time.Time) {
+		t.Helper()
+		blocked, err := store.BlockedObject(key)
+		if err != nil {
+			t.Fatal(err)
+		} else if want == nil && blocked.PreserveUntil != nil {
+			t.Fatalf("expected no hold, got %v", *blocked.PreserveUntil)
+		} else if want != nil && (blocked.PreserveUntil == nil || !blocked.PreserveUntil.Equal(*want)) {
+			t.Fatalf("expected hold until %v, got %v", *want, blocked.PreserveUntil)
+		}
+	}
+
+	if err := store.BlockObject(key, "csam-1", nil); err != nil {
+		t.Fatal(err)
+	}
+	assertPreserveUntil(nil)
+
+	preserveUntil := time.Now().Add(time.Hour).Truncate(time.Second)
+	if err := store.BlockObject(key, "csam-2", &preserveUntil); err != nil {
+		t.Fatal(err)
+	}
+	assertPreserveUntil(&preserveUntil)
+
+	// blocking an already blocked key without a hold keeps the hold
+	if err := store.BlockObject(key, "csam-3", nil); err != nil {
+		t.Fatal(err)
+	}
+	assertPreserveUntil(&preserveUntil)
+
+	// an earlier hold is ignored and a later one extends the hold
+	earlier, later := preserveUntil.Add(-time.Minute), preserveUntil.Add(time.Minute)
+	if err := store.BlockObject(key, "csam-4", &earlier); err != nil {
+		t.Fatal(err)
+	}
+	assertPreserveUntil(&preserveUntil)
+	if err := store.BlockObject(key, "csam-5", &later); err != nil {
+		t.Fatal(err)
+	}
+	assertPreserveUntil(&later)
+
+	if list, err := store.BlockedObjects(0, 10); err != nil {
+		t.Fatal(err)
+	} else if len(list) != 1 || list[0].PreserveUntil == nil || !list[0].PreserveUntil.Equal(later) {
+		t.Fatalf("unexpected blocklist: %+v", list)
+	}
+
+	// removing the entry is the only way to clear a hold
+	if err := store.UnblockObject(key); err != nil {
+		t.Fatal(err)
+	} else if err := store.BlockObject(key, "csam-6", nil); err != nil {
+		t.Fatal(err)
+	}
+	assertPreserveUntil(nil)
+}
+
+// TestBlockedObjectPreservationHold asserts held objects can't be deleted until
+// the hold expires.
+func TestBlockedObjectPreservationHold(t *testing.T) {
+	store := initPostgres(t, zap.NewNop())
+
+	acc := proto.Account(types.GeneratePrivateKey().PublicKey())
+	store.addTestAccount(t, types.PublicKey(acc))
+	hk := store.addTestHost(t)
+	store.addTestContract(t, hk)
+	key := store.addTestSpace(t, acc).PublicKey()
+	obj := store.pinTestObject(t, acc, hk)
+	if err := store.PinSpaceObject(acc, key, obj.PinRequest()); err != nil {
+		t.Fatal(err)
+	}
+
+	unheld := store.pinTestObject(t, acc, hk)
+	if err := store.BlockObject(unheld.ID(), "dmca", nil); err != nil {
+		t.Fatal(err)
+	} else if err := store.DeleteObject(acc, unheld.ID()); err != nil {
+		t.Fatal(err)
+	}
+
+	preserveUntil := time.Now().Add(time.Hour)
+	if err := store.BlockObject(obj.ID(), "csam", &preserveUntil); err != nil {
+		t.Fatal(err)
+	} else if err := store.DeleteObject(acc, obj.ID()); !errors.Is(err, slabs.ErrObjectHeld) {
+		t.Fatalf("expected ErrObjectHeld deleting the object, got %v", err)
+	} else if err := store.DeleteSpaceObject(acc, key, obj.ID()); !errors.Is(err, slabs.ErrObjectHeld) {
+		t.Fatalf("expected ErrObjectHeld deleting the space object, got %v", err)
+	} else if err := store.DeleteSpace(acc, key); !errors.Is(err, slabs.ErrObjectHeld) {
+		t.Fatalf("expected ErrObjectHeld deleting the space, got %v", err)
+	}
+
+	store.expirePreservationHold(t, obj.ID())
+	if err := store.DeleteObject(acc, obj.ID()); err != nil {
+		t.Fatal(err)
+	} else if err := store.DeleteSpaceObject(acc, key, obj.ID()); err != nil {
+		t.Fatal(err)
+	} else if err := store.DeleteSpace(acc, key); err != nil {
+		t.Fatal(err)
+	}
+	store.assertPinnedSlabs(t, acc)
 }

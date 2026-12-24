@@ -42,10 +42,13 @@ func NewClient(addr, password string) *Client {
 }
 
 // AppConnectKeys retrieves a paginated list of application connection keys.
-func (c *Client) AppConnectKeys(ctx context.Context, offset, limit int) (keys []accounts.ConnectKey, err error) {
+func (c *Client) AppConnectKeys(ctx context.Context, offset, limit int, opts ...api.URLQueryParameterOption) (keys []accounts.ConnectKey, err error) {
 	values := url.Values{}
 	values.Set("offset", fmt.Sprintf("%d", offset))
 	values.Set("limit", fmt.Sprintf("%d", limit))
+	for _, opt := range opts {
+		opt(values)
+	}
 	err = c.c.GET(ctx, "/apps/connect/keys?"+values.Encode(), &keys)
 	return
 }
@@ -169,14 +172,14 @@ func (c *Client) DeleteAccount(ctx context.Context, acc proto.Account) (err erro
 	return
 }
 
-// UpdateAccount updates the max pinned data limit for the given account.
+// UpdateAccount updates the non-nil fields of the given account.
 func (c *Client) UpdateAccount(ctx context.Context, ak types.PublicKey, updates accounts.UpdateAccountRequest) error {
 	return c.c.PATCH(ctx, fmt.Sprintf("/account/%s", ak), updates, nil)
 }
 
 // PruneSlabs prunes all pinned slabs of the given account not currently
 // connected to an object. Use api.WithBefore to override the default cutoff
-// (1 hour ago).
+// (72 hours ago).
 func (c *Client) PruneSlabs(ctx context.Context, ak types.PublicKey, opts ...api.URLQueryParameterOption) error {
 	values := url.Values{}
 	for _, opt := range opts {
@@ -342,6 +345,24 @@ func (c *Client) HostsBlocklistRemove(ctx context.Context, hostKey types.PublicK
 	return
 }
 
+// ObjectAccounts returns the accounts that have pinned an object with the given
+// key, along with their connect keys. Space pins include the space key and its
+// owner's account.
+func (c *Client) ObjectAccounts(ctx context.Context, objectKey types.Hash256, opts ...api.URLQueryParameterOption) (objectAccounts []slabs.ObjectAccount, err error) {
+	values := url.Values{}
+	for _, opt := range opts {
+		opt(values)
+	}
+	err = c.c.GET(ctx, fmt.Sprintf("/object/%s/accounts?%s", objectKey, values.Encode()), &objectAccounts)
+	return
+}
+
+// ObjectSlabs returns the slab slices of the object with the given key.
+func (c *Client) ObjectSlabs(ctx context.Context, objectKey types.Hash256) (resp ObjectSlabsResponse, err error) {
+	err = c.c.GET(ctx, fmt.Sprintf("/object/%s/slabs", objectKey), &resp)
+	return
+}
+
 // ObjectsBlocklist returns the objects on the blocklist.
 func (c *Client) ObjectsBlocklist(ctx context.Context, opts ...api.URLQueryParameterOption) (blocklist []slabs.BlockedObject, err error) {
 	values := url.Values{}
@@ -353,10 +374,8 @@ func (c *Client) ObjectsBlocklist(ctx context.Context, opts ...api.URLQueryParam
 }
 
 // ObjectBlocklistAdd adds the given object key to the blocklist.
-func (c *Client) ObjectBlocklistAdd(ctx context.Context, objectKey types.Hash256, reason string) (err error) {
-	err = c.c.PUT(ctx, fmt.Sprintf("/objects/blocklist/%s", objectKey), ObjectBlocklistRequest{
-		Reason: reason,
-	})
+func (c *Client) ObjectBlocklistAdd(ctx context.Context, objectKey types.Hash256, req ObjectBlocklistRequest) (err error) {
+	err = c.c.PUT(ctx, fmt.Sprintf("/objects/blocklist/%s", objectKey), req)
 	return
 }
 
@@ -456,7 +475,7 @@ func (c *Client) DeleteSlab(ctx context.Context, slabID slabs.SlabID) error {
 }
 
 // PruneAccounts prunes orphaned slabs for all accounts. Only available in
-// debug mode. Use api.WithBefore to override the default cutoff (1 hour ago).
+// debug mode. Use api.WithBefore to override the default cutoff (72 hours ago).
 func (c *Client) PruneAccounts(ctx context.Context, opts ...api.URLQueryParameterOption) error {
 	values := url.Values{}
 	for _, opt := range opts {

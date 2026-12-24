@@ -122,7 +122,10 @@ func (cm *ContractManager) pinSectors(ctx context.Context, hostKey types.PublicK
 		if err := func() error {
 			log := log.With(zap.Stringer("contractID", contractID))
 
-			lc, unlock := cm.cl.LockContract(contractID)
+			lc, unlock, err := cm.cl.LockContract(ctx, contractID)
+			if err != nil {
+				return fmt.Errorf("failed to lock contract: %w", err)
+			}
 			defer unlock()
 
 			prices, err := cm.client.Prices(ctx, hostKey)
@@ -182,6 +185,12 @@ func (cm *ContractManager) pinSectors(ctx context.Context, hostKey types.PublicK
 				attemptedSectors := sectors
 				if uint64(len(attemptedSectors)) > maxAppendSectors {
 					attemptedSectors = attemptedSectors[:maxAppendSectors]
+				}
+				// trash the roots before appending them, the host may append
+				// them even if the RPC fails or we crash before pinning them.
+				// PinSectors clears the roots it pins.
+				if err := cm.store.AddSectorTrash(contractID, attemptedSectors); err != nil {
+					return rhp.ContractRevision{}, proto.Usage{}, fmt.Errorf("failed to trash sectors before appending: %w", err)
 				}
 				res, err = cm.client.AppendSectors(ctx, cm.signer, cm.chain, contract, attemptedSectors)
 				if err != nil {

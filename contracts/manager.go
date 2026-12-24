@@ -3,6 +3,7 @@ package contracts
 import (
 	"context"
 	"fmt"
+	"sync"
 	"time"
 
 	"go.sia.tech/core/consensus"
@@ -19,13 +20,15 @@ import (
 )
 
 const (
-	oneTB               = 1 << 40                                   // 1TB
+	oneHundredGB        = 100 << 30                                 // 100GB
 	minRemainingStorage = (10 * 1 << 30) / uint64(proto.SectorSize) // 10GB
-	maxContractSize     = 10 * 1 << 40                              // 10TB
+	maxContractSize     = 10 * 1 << 40                              // 10TiB
 
 	fundTimeout  = 2 * time.Minute
 	pinTimeout   = 2 * time.Minute
-	pruneTimeout = 2 * time.Minute
+	pruneTimeout = 5 * time.Minute
+
+	pruneConcurrency = 10
 
 	pruneIntervalSuccess = 24 * time.Hour
 	pruneIntervalFailure = 3 * time.Hour
@@ -52,8 +55,8 @@ type (
 	// AccountFunder defines an interface to fund accounts and pools.
 	AccountFunder interface {
 		AttachPools(ctx context.Context, hostKey types.PublicKey, inputs []rhp.PoolAttachInput, validity time.Duration) error
-		FundAccounts(ctx context.Context, host hosts.Host, contractIDs []types.FileContractID, accounts []accounts.HostAccount, target types.Currency, log *zap.Logger) (int, int, error)
-		FundPools(ctx context.Context, host hosts.Host, contractIDs []types.FileContractID, pools []accounts.HostPool, target types.Currency, log *zap.Logger) (int, int, error)
+		FundAccounts(ctx context.Context, host hosts.Host, contractIDs []types.FileContractID, accounts []accounts.HostAccount, target types.Currency, log *zap.Logger) (FundResult, error)
+		FundPools(ctx context.Context, host hosts.Host, contractIDs []types.FileContractID, pools []accounts.HostPool, target types.Currency, log *zap.Logger) (FundResult, error)
 	}
 
 	// AccountManager defines an interface that allows fetching and updating
@@ -77,7 +80,9 @@ type (
 	// ChainManager is the minimal interface of ChainManager functionality the
 	// ContractManager requires.
 	ChainManager interface {
+		BestIndex(height uint64) (types.ChainIndex, bool)
 		Block(id types.BlockID) (types.Block, bool)
+		State(id types.BlockID) (consensus.State, bool)
 		TipState() consensus.State
 		V2TransactionSet(basis types.ChainIndex, txn types.V2Transaction) (types.ChainIndex, []types.V2Transaction, error)
 	}
@@ -91,7 +96,7 @@ type (
 		AppendSectors(ctx context.Context, signer rhp.ContractSigner, chain client.ChainManager, revision rhp.ContractRevision, sectors []types.Hash256) (rhp.RPCAppendSectorsResult, error)
 		SectorRoots(ctx context.Context, signer rhp.ContractSigner, chain client.ChainManager, contract rhp.ContractRevision, offset, length uint64) (rhp.RPCSectorRootsResult, error)
 		FreeSectors(ctx context.Context, signer rhp.ContractSigner, chain client.ChainManager, contract rhp.ContractRevision, indices []uint64) (rhp.RPCFreeSectorsResult, error)
-		LatestRevision(ctx context.Context, hostKey types.PublicKey, contractID types.FileContractID) (proto.RPCLatestRevisionResponse, error)
+		LatestRevision(ctx context.Context, chain client.ChainManager, hostKey, renterKey types.PublicKey, contractID types.FileContractID) (proto.RPCLatestRevisionResponse, error)
 		Prices(ctx context.Context, hostKey types.PublicKey) (proto.HostPrices, error)
 	}
 
@@ -122,9 +127,10 @@ type (
 		ContractRevision(contractID types.FileContractID) (rhp.ContractRevision, bool, error)
 		ContractElementsForBroadcast(maxBlocksSinceExpiry uint64) ([]types.V2FileContractElement, error)
 		ContractsForBroadcasting(minBroadcast time.Time, limit int) ([]types.FileContractID, error)
-		ContractsForFunding(hk types.PublicKey, limit int) ([]types.FileContractID, error)
+		ContractsForFunding(hk types.PublicKey, maxContractSize uint64, limit int) ([]types.FileContractID, error)
 		ContractsForPinning(hk types.PublicKey, maxContractSize uint64) ([]types.FileContractID, error)
 		ContractsForPruning(hk types.PublicKey) ([]types.FileContractID, error)
+		ClaimContractForPruning(contractID types.FileContractID, claimDuration time.Duration) (bool, error)
 
 		MaintenanceSettings() (MaintenanceSettings, error)
 		UpdateMaintenanceSettings(ms MaintenanceSettings) error
@@ -135,9 +141,14 @@ type (
 		MarkUnrenewableContractsBad(maxProofHeight uint64) error
 		MarkSectorsUnpinnable(threshold time.Time) error
 		PinSectors(contractID types.FileContractID, roots []types.Hash256) error
+		ContractSectorTrash(contractID types.FileContractID, maxID int64, limit int) (map[types.Hash256]int64, error)
+		DeleteSectorTrash(contractID types.FileContractID, ids []int64) error
+		PruneBackfillEnd(contractID types.FileContractID) (uint64, error)
+		UpdatePruneBackfillEnd(contractID types.FileContractID, end uint64) error
+		AddSectorTrash(contractID types.FileContractID, roots []types.Hash256) error
 		PrunableContractRoots(contractID types.FileContractID, roots []types.Hash256) ([]types.Hash256, error)
 		PruneExpiredContractElements(maxBlocksSinceExpiry uint64) error
-		PruneContractSectorsMap(maxBlocksSinceExpiry uint64) error
+		PruneContractSectorsMap(ctx context.Context, maxBlocksSinceExpiry uint64) error
 		RejectPendingContracts(maxFormation time.Time) error
 		ScheduleAccountForFunding(hostKey types.PublicKey, account proto.Account) error
 		UnpinnedSectors(hostKey types.PublicKey, limit int) ([]types.Hash256, error)
@@ -229,6 +240,9 @@ type (
 
 		triggerFundingChan chan struct{}
 
+		pruneWalksMu sync.Mutex
+		pruneWalks   map[types.FileContractID]pruneWalk
+
 		log *zap.Logger
 		tg  *threadgroup.ThreadGroup
 
@@ -295,7 +309,7 @@ func WithPruneIntervalSuccess(interval time.Duration) ContractManagerOpt {
 }
 
 // WithSectorRootsBatchSize sets the batch size for fetching sector roots.
-// The default is 1TB worth of sectors.
+// The default is 100GB worth of sectors.
 func WithSectorRootsBatchSize(batchSize uint64) ContractManagerOpt {
 	if batchSize < 1 {
 		panic("sector roots batch size must be at least 1") // developer error
@@ -501,6 +515,7 @@ func newContractManager(renterKey types.PublicKey, accounts AccountManager, acco
 		renterKey: renterKey,
 
 		triggerFundingChan: make(chan struct{}, 1),
+		pruneWalks:         make(map[types.FileContractID]pruneWalk),
 
 		log: zap.NewNop(),
 		tg:  threadgroup.New(),
@@ -516,7 +531,7 @@ func newContractManager(renterKey types.PublicKey, accounts AccountManager, acco
 		pruneIntervalFailure:              3 * time.Hour,      // 3 hours
 		revisionBroadcastInterval:         7 * 24 * time.Hour, // 1 week,
 		syncPollInterval:                  time.Minute,
-		sectorRootsBatchSize:              oneTB / proto.SectorSize, // 1TB worth of sectors
+		sectorRootsBatchSize:              oneHundredGB / proto.SectorSize, // 100GB worth of sectors
 	}
 	for _, opt := range opts {
 		opt(cm)

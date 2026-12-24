@@ -1,3 +1,194 @@
+## 0.6.6 (2026-12-22)
+
+### Features
+
+- Add `unrecoverable` field to object events
+- Track sectors queued for contract pruning
+
+#### Add an admin endpoint to fetch the slabs of an object
+
+`GET /object/:objectkey/slabs` returns the slab slices of a pinned object,
+including blocked objects, so admins can locate data the app API refuses to
+serve.
+
+#### Add an expiring preservation hold to the object blocklist
+
+`[PUT] /objects/blocklist/:objectkey` now accepts a `preserveUntil` timestamp.
+Until it passes, accounts can not delete the blocked object and pruning keeps it.
+
+#### Added log file rotation
+
+The log file is now rotated once it reaches `log.file.maxSize` MB (default 100). Up to `log.file.maxBackups` (default 10) compressed backups are kept. Set `maxSize` to 0 to disable rotation.
+
+#### Allow setting a friendly name and description for apps
+
+The `[PATCH] /account/:accountkey` admin route now accepts a `friendlyName` and `friendlyDescription` to label the apps attached to a connect key. This makes it easier to tell apart multiple accounts with the same app ID registered with the same connect key. The `[GET] /accounts` endpoint can now also be sorted by `lastUsed` using the `sortby` and `desc` query parameters.
+
+### Fixes
+
+- Allow re-pinning slabs with lost sectors
+- Prevent multiple indexers from pruning the same contract
+- Prune the sectors of expired contracts in the background instead of blocking chain updates.
+- Return every sector from `GET /slabs/:slabid`, with a zero host key for lost sectors
+- Tweak pruning config
+- Update coreutils from v0.25.7 to v0.25.8.
+- Update coreutils to v0.25.5
+
+#### Renew full contracts with minimal funding
+
+Contracts that reached their maximum size are renewed with the minimum allowance and no additional collateral, since new contracts with the host take over uploads and account funding. Full contracts are no longer used to fund accounts.
+
+## 0.6.5 (2026-11-25)
+
+### Fixes
+
+- Update core from v0.21.8 to v0.21.9.
+- Update coreutils from v0.25.3 to v0.25.4.
+
+## 0.6.4 (2026-11-19)
+
+### Features
+
+- Add metrics for account funding
+- Added `exceedsquota` query parameter to `GET /apps/connect/keys`
+
+#### Added support for shared spaces
+
+Spaces are private collections of encrypted objects shared with registered accounts. Owners can invite additional members with read, write, delete, or admin access. Space objects are listed separately from personal objects. Pins count against the owner's storage quota. Objects are retained when members leave. Owners and admins can revoke access at any time.
+
+Unlike sharing keys, this enables apps to implement shared folders or drives while data stays encrypted, private, and access is limited to invited members.
+Apps can synchronize space objects through a cursor-based event stream that includes updates and deletions.
+
+#### Return 403 when pinning slabs exceeds a storage limit
+
+`POST /slabs` now responds with `403 Forbidden` instead of `500` when the account's quota or the app's storage limit is full, with the stable body `account storage limit exceeded` or `app storage limit exceeded`.
+
+### Fixes
+
+- Don't increment consecutive funding failures when `TryLock` fails
+- Fix `TestAuthConnectRateLimit` NDF
+- Fix the math in HostFundTarget by dropping the division by 2.
+- Lock contracts per batch when pruning instead of for the whole contract
+- Reject pinning objects with duplicate slabs
+- Reject oversized signed URL credentials instead of panicking
+- Simplify the prunable contract roots query to avoid scanning the unpinnable sector index
+- Wait up to 5 seconds for a locked contract when funding accounts instead of skipping it
+
+## 0.6.3 (2026-10-30)
+
+### Fixes
+
+- Add endpoint to get accounts who pinned an object
+
+#### Fix admin API spec mismatches
+
+The admin OpenAPI spec now matches what the API sends and accepts. Protocol versions are strings like `v1.2.3`, the hosts blocklist request uses `hostKeys` and its Go example passes reasons as a slice, the lost sectors reset route is `/host/{hostkey}/lostsectors/reset`, `/state` includes `syncHeight`, hosts include `accountFunding`, `totalSpent`, and `stuckSince` instead of `fundsSpent` and report `recentUptime` as a number, account stats include `pinnedData` and `pinnedSize`, and detailed host stats include `protocolVersion` and `release`.
+
+#### Update coreutils
+
+Update `go.sia.tech/coreutils` to v0.25.3.
+
+## 0.6.2 (2026-10-26)
+
+### Fixes
+
+- Fix panic when updating pinned settings with the explorer disabled
+- The app authorization page draws its logo itself instead of loading it from sia.tech
+
+#### Fix blocking hosts that are not in the hosts table
+
+Blocking a host that indexd has not seen yet no longer fails when no reasons are given, and blocking it again now merges the new reasons with the existing ones instead of replacing them.
+
+## 0.6.1 (2026-10-08)
+
+### Features
+
+- Implement sparse object listing for sharing API
+
+#### Report object size when listing objects without slabs
+
+Object events and objects listed without their slabs (`includeslabs=false` on
+`GET /objects`, `GET /sharing/:key/objects`, and `GET /shared/objects`) now
+include the object's logical `size` in bytes, so callers no longer need to page
+through every slab slice to learn how large an object is. The size is stored
+when the object is pinned and existing objects are backfilled by a database
+migration.
+
+`SealedObjectWithoutSlabs` gains a `Size` field, and `SealedObject` and
+`PinObjectRequest` gain a `Size()` method that sums their slab slice lengths.
+
+### Fixes
+
+- Don't scan offline hosts more than once per hour after enough consecutive failures
+- Fix parallel host scanning
+- Interleave remote migration passes so workers don't idle behind the slowest slab of a pass
+- Limit concurrent account funding to 10 hosts
+
+#### Skip fully attached pools when looking for pending pool attachments
+
+Funding no longer rescans every account of every pool on every host each cycle, only pools that gained accounts since they were last fully attached.
+
+## 0.6.0 (2026-09-28)
+
+### Breaking Changes
+
+#### Negotiate CBOR responses on every app endpoint
+
+Every application API endpoint that returns a body now returns CBOR when the
+request's `Accept` header names `application/cbor`, and JSON otherwise. The
+negotiated responses set `Vary: Accept`. The Sia binary encoding previously
+served for `Accept: application/octet-stream` has been replaced, so
+`slabs.PinnedSlab` no longer implements `types.EncoderTo` and
+`types.DecoderFrom`.
+
+### Features
+
+- Add object listing without slab slices and object slab-slice pagination
+- Track file contract tax
+
+#### Prune node by default
+
+The consensus prune target now defaults to a week of blocks (1008) when it is
+not set in the config file. Setting `consensus.pruneTarget` to 0 explicitly
+disables pruning.
+
+### Fixes
+
+- Don't validate an existing slab's bad hosts count when pinning
+- Only rebind a lost sector to a host with a good contract
+- Reset a sector's failed integrity checks when it is rebound to a host
+
+#### Fix funding backoff overflow
+
+Fixed the account and pool funding backoff overflowing after ~28 consecutive failures, which caused funding to spin on a single failing host and stall funding for all other hosts.
+
+#### Fix object events being skipped by the cursor
+
+An event now takes its position in the stream from a background publisher rather
+than from the transaction that wrote it, so a slow commit can no longer land
+behind a cursor that has already moved on. Clients need no update, though an
+event normally becomes visible within two seconds of the write instead of
+within the same second.
+
+#### Fix offline detection
+
+Determine indexer connectivity by probing known external sites instead of relying
+on syncer peers, which can remain connected while offline. Cache connectivity
+results for 30 seconds to avoid excessive probes during host scans.
+
+#### Mark slabs unrecoverable after 30 days of failed recovery
+
+A slab is marked unrecoverable once its shards have failed to recover for 30
+days while fewer than MinShards of its sectors are stored on a host. A
+successful recovery resets the window, even if uploading the recovered shards
+fails.
+
+#### Require RHP 5.1.0 hosts by default
+
+A new deployment initializes `MinProtocolVersion` at 5.1.0 rather than 5.0.2, so
+a host needs balance pool support to pass the default usability check. Existing
+deployments keep the minimum already stored in their settings.
+
 ## 0.5.0 (2026-09-09)
 
 ### Breaking Changes

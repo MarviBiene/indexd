@@ -229,11 +229,26 @@ func (ts testStore) setRevisionRemainingCollateral(t testing.TB, fcid types.File
 	}
 }
 
-// setContractProofHeight updates the proof height of a contract.
+// setContractProofHeight updates the proof height of a contract and the proof
+// and expiration height of its raw revision.
 func (ts testStore) setContractProofHeight(t testing.TB, fcid types.FileContractID, height uint64) {
 	t.Helper()
 
-	_, err := ts.Exec(t.Context(), `UPDATE contracts SET proof_height = $1 WHERE contract_id = $2`, height, sqlHash256(fcid))
+	rev, _, err := ts.ContractRevision(fcid)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rev.Revision.ProofHeight = height
+	rev.Revision.ExpirationHeight = height + proto.ProofWindow
+
+	var buf bytes.Buffer
+	e := types.NewEncoder(&buf)
+	rev.Revision.EncodeTo(e)
+	if err := e.Flush(); err != nil {
+		t.Fatal(err)
+	}
+
+	_, err = ts.Exec(t.Context(), `UPDATE contracts SET proof_height = $1, raw_revision = $2 WHERE contract_id = $3`, height, buf.Bytes(), sqlHash256(fcid))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -378,6 +393,17 @@ func (ts testStore) addPinnedSectors(t testing.TB, hk types.PublicKey, fcid type
 
 	// then pin to the contract
 	if err := ts.PinSectors(fcid, roots); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// addTrashedSectors pins sectors to a contract and marks them as lost, which
+// trashes them.
+func (ts testStore) addTrashedSectors(t testing.TB, hk types.PublicKey, fcid types.FileContractID, roots []types.Hash256) {
+	t.Helper()
+
+	ts.addPinnedSectors(t, hk, fcid, roots)
+	if err := ts.MarkSectorsLost(hk, roots); err != nil {
 		t.Fatal(err)
 	}
 }
@@ -589,8 +615,16 @@ func (cm *chainManagerMock) AddV2PoolTransactions(basis types.ChainIndex, txns [
 	return false, nil
 }
 
+func (cm *chainManagerMock) BestIndex(height uint64) (types.ChainIndex, bool) {
+	return types.ChainIndex{}, false
+}
+
 func (cm *chainManagerMock) Block(id types.BlockID) (types.Block, bool) {
 	return types.Block{Timestamp: time.Now()}, true
+}
+
+func (cm *chainManagerMock) State(id types.BlockID) (consensus.State, bool) {
+	return consensus.State{}, false
 }
 
 func (cm *chainManagerMock) TipState() consensus.State {
@@ -1102,6 +1136,44 @@ func TestProcessActions(t *testing.T) {
 		t.Fatal(err)
 	}
 	assert(1, 1)
+}
+
+type blockingPruneStore struct {
+	testStore
+	started chan struct{}
+}
+
+func (s *blockingPruneStore) PruneContractSectorsMap(ctx context.Context, maxBlocksSinceExpiry uint64) error {
+	select {
+	case s.started <- struct{}{}:
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+	<-ctx.Done()
+	return ctx.Err()
+}
+
+// TestPruneExpiredSectorsLoop asserts that expired contract sectors are pruned
+// in the background without blocking ProcessActions.
+func TestPruneExpiredSectorsLoop(t *testing.T) {
+	store := &blockingPruneStore{
+		testStore: newTestStore(t),
+		started:   make(chan struct{}),
+	}
+	cm, err := contracts.NewManager(types.GeneratePrivateKey(), newAccountsManagerMock(), nil, newChainManagerMock(), store, nil, nil, nil, contracts.NewContractLocker(), newHostManagerMock(store.testStore), &syncerMock{}, &walletMock{},
+		contracts.WithMaintenanceFrequency(50*time.Millisecond))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer cm.Close()
+
+	<-store.started
+	if err := cm.ProcessActions(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	if err := cm.Close(); err != nil {
+		t.Fatal(err)
+	}
 }
 
 func TestApplyRevertRenewedTo(t *testing.T) {

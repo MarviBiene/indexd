@@ -1,4 +1,4 @@
-# [![Indexd](https://sia.tech/api/media/file/banner-indexd.png)](http://sia.tech)
+# [![Indexd](.github/assets/banner.png)](http://sia.tech)
 
 [![GoDoc](https://godoc.org/go.sia.tech/indexd?status.svg)](https://godoc.org/go.sia.tech/indexd)
 
@@ -148,7 +148,7 @@ syncer:
 consensus:
     network: mainnet # mainnet | zen
     indexBatchSize: 1000
-    pruneTarget: 64 # number of blocks to keep when pruning (0 to disable, minimum 6 hours of blocks)
+    pruneTarget: 1008 # number of blocks to keep when pruning (0 to disable, minimum 6 hours of blocks)
 explorer:
     enabled: true
     url: https://api.siascan.com
@@ -169,6 +169,10 @@ log:
         level: info # log level for file logger
         format: json # log format (human, json)
         path: /var/log/indexd/indexd.log # the path of the log file
+        maxSize: 100 # rotate the log file after this many MB (0 disables rotation)
+        maxBackups: 10 # number of rotated log files to keep (0 keeps all)
+        maxAge: 0 # days to keep rotated log files (0 keeps forever)
+        compress: true # gzip rotated log files
 database:
     host: localhost # the hostname or IP address of the PostgreSQL server
     port: 5432 # the port of the PostgreSQL server

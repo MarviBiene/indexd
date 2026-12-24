@@ -18,6 +18,7 @@ var (
 	MaxContractGrowthRate uint64         = maxContractGrowthRate
 	MinAllowance          types.Currency = minAllowance
 	MinHostCollateral     types.Currency = minHostCollateral
+	MaxContractAmount     types.Currency = maxContractAmount
 	PruneIntervalSuccess                 = pruneIntervalSuccess
 	PruneIntervalFailure                 = pruneIntervalFailure
 )
@@ -27,6 +28,7 @@ var (
 	NewTestContractManager = newContractManager
 
 	ContractFunding           = contractFunding
+	MaxRenewableContractSize  = maxRenewableContractSize
 	IsBeyondMaxRevisionHeight = isBeyondMaxRevisionHeight
 )
 
@@ -89,6 +91,10 @@ func (cm *ContractManager) PerformBroadcastContractRevisions(ctx context.Context
 
 func (cm *ContractManager) PerformSectorPinningOnHost(ctx context.Context, host hosts.Host, log *zap.Logger) error {
 	return cm.performSectorPinningOnHost(ctx, host, log)
+}
+
+func (cm *ContractManager) PruneContractBatch(ctx context.Context, contractID types.FileContractID, end uint64, trash map[types.Hash256]int64) (int, uint64, error) {
+	return cm.pruneContractBatch(ctx, contractID, end, trash)
 }
 
 func (cm *ContractManager) PerformContractPruningOnHost(ctx context.Context, host hosts.Host, log *zap.Logger) error {

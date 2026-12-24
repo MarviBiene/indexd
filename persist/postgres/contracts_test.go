@@ -5,8 +5,10 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"maps"
 	"math"
 	"reflect"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -460,6 +462,8 @@ func TestContractsForBroadcasting(t *testing.T) {
 func TestContractsForFunding(t *testing.T) {
 	store := initPostgres(t, zaptest.NewLogger(t).Named("postgres"))
 
+	const maxContractSize = 1 << 40
+
 	updateAllowance := func(contractID types.FileContractID, allowance types.Currency) {
 		t.Helper()
 		_, err := store.pool.Exec(t.Context(), `UPDATE contracts SET initial_allowance = $1, remaining_allowance = $1 WHERE contract_id = $2`, sqlCurrency(allowance), sqlHash256(contractID))
@@ -486,7 +490,7 @@ func TestContractsForFunding(t *testing.T) {
 
 	// assert only 3 contracts are returned for h1, in order, the fourth has no
 	// remaining allowance and h2 doesn't have contracts yet
-	if fcids, err := store.ContractsForFunding(hk1, 10); err != nil {
+	if fcids, err := store.ContractsForFunding(hk1, maxContractSize, 10); err != nil {
 		t.Fatal("unexpected", err)
 	} else if len(fcids) != 3 {
 		t.Fatalf("expected 3 contract, got %d", len(fcids))
@@ -496,11 +500,11 @@ func TestContractsForFunding(t *testing.T) {
 		t.Fatalf("expected contract %v, got %v", fcid3, fcids[1])
 	} else if fcids[2] != fcid1 {
 		t.Fatalf("expected contract %v, got %v", fcid1, fcids[2])
-	} else if fcids, err := store.ContractsForFunding(hk1, 1); err != nil {
+	} else if fcids, err := store.ContractsForFunding(hk1, maxContractSize, 1); err != nil {
 		t.Fatal("unexpected", err)
 	} else if len(fcids) != 1 {
 		t.Fatalf("expected 1 contract, got %d", len(fcids))
-	} else if fcids, err := store.ContractsForFunding(hk2, 10); err != nil {
+	} else if fcids, err := store.ContractsForFunding(hk2, maxContractSize, 10); err != nil {
 		t.Fatal("unexpected", err)
 	} else if len(fcids) != 0 {
 		t.Fatalf("expected no contracts, got %d", len(fcids))
@@ -526,18 +530,31 @@ func TestContractsForFunding(t *testing.T) {
 	updateAllowance(fcid5, types.Siacoins(1))
 
 	// assert we have only one contract for h1 now, and one on h2
-	if fcids, err := store.ContractsForFunding(hk1, 10); err != nil {
+	if fcids, err := store.ContractsForFunding(hk1, maxContractSize, 10); err != nil {
 		t.Fatal("unexpected", err)
 	} else if len(fcids) != 1 {
 		t.Fatalf("expected 1 contract, got %d", len(fcids))
 	} else if fcids[0] != fcid3 {
 		t.Fatalf("expected contract %v, got %v", fcid3, fcids[0])
-	} else if fcids, err := store.ContractsForFunding(hk2, 10); err != nil {
+	} else if fcids, err := store.ContractsForFunding(hk2, maxContractSize, 10); err != nil {
 		t.Fatal("unexpected", err)
 	} else if len(fcids) != 1 {
 		t.Fatalf("expected 1 contract, got %d", len(fcids))
 	} else if fcids[0] != fcid5 {
 		t.Fatalf("expected contract %v, got %v", fcid5, fcids[0])
+	}
+
+	// assert contracts that reached the max size are not returned
+	if _, err := store.pool.Exec(t.Context(), `UPDATE contracts SET capacity = $1, size = $1 WHERE contract_id = $2`, proto.SectorSize, sqlHash256(fcid5)); err != nil {
+		t.Fatal(err)
+	} else if fcids, err := store.ContractsForFunding(hk2, proto.SectorSize, 10); err != nil {
+		t.Fatal("unexpected", err)
+	} else if len(fcids) != 0 {
+		t.Fatalf("expected no contracts, got %d", len(fcids))
+	} else if fcids, err := store.ContractsForFunding(hk2, proto.SectorSize+1, 10); err != nil {
+		t.Fatal("unexpected", err)
+	} else if len(fcids) != 1 {
+		t.Fatalf("expected 1 contract, got %d", len(fcids))
 	}
 }
 
@@ -627,6 +644,15 @@ func TestContractsForPruning(t *testing.T) {
 	// add contracts for h2
 	addContract(hk2, types.FileContractID{7}, types.NewCurrency64(1), 100, contracts.ContractStateActive, true, now) // ok
 
+	addContract(hk2, types.FileContractID{8}, types.NewCurrency64(1), 100, contracts.ContractStateActive, true, now) // no trashed sectors
+
+	// trash a sector on every contract except contract 8
+	for i := range byte(7) {
+		if err := store.AddSectorTrash(types.FileContractID{i + 1}, []types.Hash256{{1}}); err != nil {
+			t.Fatal(err)
+		}
+	}
+
 	// assert contracts for pruning for h1
 	contractIDs, err := store.ContractsForPruning(hk1)
 	if err != nil {
@@ -661,9 +687,10 @@ func TestPrunableContractRoots(t *testing.T) {
 	hk1 := store.addTestHost(t)
 	hk2 := store.addTestHost(t)
 
-	// add a contract for each host
+	// add a contract for each host and a second contract on host 1
 	fcid1 := store.addTestContract(t, hk1, types.FileContractID{1})
 	fcid2 := store.addTestContract(t, hk2, types.FileContractID{2})
+	fcid3 := store.addTestContract(t, hk1, types.FileContractID{3})
 
 	// prepare roots
 	roots := []types.Hash256{
@@ -699,14 +726,21 @@ func TestPrunableContractRoots(t *testing.T) {
 	slabID := slabIDs[0]
 
 	// freshly pinned slabs shouldn't have prunable roots
-	if indices, err := store.PrunableContractRoots(fcid1, roots[:2]); err != nil {
+	if prunable, err := store.PrunableContractRoots(fcid1, roots[:2]); err != nil {
 		t.Fatal(err)
-	} else if len(indices) != 0 {
-		t.Fatalf("unexpected prunable indices, %+v", indices)
-	} else if indices, err := store.PrunableContractRoots(fcid2, roots[2:]); err != nil {
+	} else if len(prunable) != 0 {
+		t.Fatalf("unexpected prunable roots, %+v", prunable)
+	} else if prunable, err := store.PrunableContractRoots(fcid2, roots[2:]); err != nil {
 		t.Fatal(err)
-	} else if len(indices) != 0 {
-		t.Fatalf("unexpected prunable indices, %+v", indices)
+	} else if len(prunable) != 0 {
+		t.Fatalf("unexpected prunable roots, %+v", prunable)
+	}
+
+	// unpinned sectors on another host are prunable
+	if prunable, err := store.PrunableContractRoots(fcid1, roots[2:]); err != nil {
+		t.Fatal(err)
+	} else if len(prunable) != 2 {
+		t.Fatalf("unexpected prunable roots, %+v", prunable)
 	}
 
 	// pin sectors for h1
@@ -725,14 +759,25 @@ func TestPrunableContractRoots(t *testing.T) {
 
 	// assert there are still no prunable roots for either contract after
 	// pinning
-	if indices, err := store.PrunableContractRoots(fcid1, roots[:2]); err != nil {
+	if prunable, err := store.PrunableContractRoots(fcid1, roots[:2]); err != nil {
 		t.Fatal(err)
-	} else if len(indices) != 0 {
-		t.Fatalf("unexpected prunable indices, %+v", indices)
-	} else if indices, err := store.PrunableContractRoots(fcid2, roots[2:]); err != nil {
+	} else if len(prunable) != 0 {
+		t.Fatalf("unexpected prunable roots, %+v", prunable)
+	} else if prunable, err := store.PrunableContractRoots(fcid2, roots[2:]); err != nil {
 		t.Fatal(err)
-	} else if len(indices) != 0 {
-		t.Fatalf("unexpected prunable indices, %+v", indices)
+	} else if len(prunable) != 0 {
+		t.Fatalf("unexpected prunable roots, %+v", prunable)
+	}
+
+	// sectors pinned to another contract are prunable, even on the same host
+	if prunable, err := store.PrunableContractRoots(fcid3, roots[:2]); err != nil {
+		t.Fatal(err)
+	} else if len(prunable) != 2 {
+		t.Fatalf("unexpected prunable roots, %+v", prunable)
+	} else if prunable, err := store.PrunableContractRoots(fcid1, roots[2:]); err != nil {
+		t.Fatal(err)
+	} else if len(prunable) != 2 {
+		t.Fatalf("unexpected prunable roots, %+v", prunable)
 	}
 
 	// unpin the second slab to remove sectors for both hosts
@@ -753,6 +798,80 @@ func TestPrunableContractRoots(t *testing.T) {
 	} else if len(prunable) != 1 || prunable[0] != roots[3] {
 		t.Fatalf("unexpected prunable roots, %+v", prunable)
 	}
+
+	assertTrashed := func(n int64) {
+		t.Helper()
+		if stats, err := store.SectorStats(); err != nil {
+			t.Fatal(err)
+		} else if stats.Trashed != n {
+			t.Fatalf("expected %d trashed sectors, got %d", n, stats.Trashed)
+		}
+	}
+
+	// assert deleting the slab only trashed its sectors on their contracts
+	if trash := store.contractTrash(t, fcid1); len(trash) != 1 {
+		t.Fatalf("unexpected trash on contract 1: %v", trash)
+	} else if _, ok := trash[roots[1]]; !ok {
+		t.Fatalf("unexpected trash on contract 1: %v", trash)
+	} else if trash := store.contractTrash(t, fcid2); len(trash) != 1 {
+		t.Fatalf("unexpected trash on contract 2: %v", trash)
+	} else if _, ok := trash[roots[3]]; !ok {
+		t.Fatalf("unexpected trash on contract 2: %v", trash)
+	}
+	assertTrashed(2)
+
+	// unpinning a sector twice keeps a single trash entry
+	if err := store.MarkSectorsLost(hk1, roots[:1]); err != nil {
+		t.Fatal(err)
+	} else if err := store.PinSectors(fcid1, roots[:1]); err != nil {
+		t.Fatal(err)
+	} else if err := store.MarkSectorsLost(hk1, roots[:1]); err != nil {
+		t.Fatal(err)
+	} else if trash := store.contractTrash(t, fcid1); len(trash) != 2 {
+		t.Fatalf("expected 2 trashed sectors on contract 1, got %v", trash)
+	}
+	assertTrashed(3)
+
+	// deleting the oldest root's trash only removes its entry
+	if trash, err := store.ContractSectorTrash(fcid1, math.MaxInt64, 1); err != nil {
+		t.Fatal(err)
+	} else if id, ok := trash[roots[1]]; len(trash) != 1 || !ok {
+		t.Fatalf("expected root 1, got %v", trash)
+	} else if err := store.DeleteSectorTrash(fcid1, []int64{id}); err != nil {
+		t.Fatal(err)
+	} else if trash := store.contractTrash(t, fcid1); len(trash) != 1 {
+		t.Fatalf("expected 1 trashed sector on contract 1, got %v", trash)
+	}
+	assertTrashed(2)
+
+	// trashing a root again during a walk gives it a new ID, so deleting
+	// the walk's trash keeps it
+	if trash := store.contractTrash(t, fcid1); len(trash) != 1 {
+		t.Fatalf("expected 1 trashed sector on contract 1, got %v", trash)
+	} else if err := store.AddSectorTrash(fcid1, slices.Collect(maps.Keys(trash))); err != nil {
+		t.Fatal(err)
+	} else if err := store.DeleteSectorTrash(fcid1, slices.Collect(maps.Values(trash))); err != nil {
+		t.Fatal(err)
+	} else if retrashed := store.contractTrash(t, fcid1); len(retrashed) != 1 || maps.Equal(trash, retrashed) {
+		t.Fatalf("expected the trash entry to survive with a new ID, got %v", retrashed)
+	}
+	assertTrashed(2)
+
+	// renew the contract and assert the trash moved to the renewed contract
+	renewedTo := types.FileContractID{4}
+	if err := store.AddRenewedContract(fcid1, renewedTo, newTestRevision(hk1), types.ZeroCurrency, types.ZeroCurrency, proto.Usage{}); err != nil {
+		t.Fatal(err)
+	} else if trash := store.contractTrash(t, fcid1); len(trash) != 0 {
+		t.Fatalf("expected no trash on the original contract, got %v", trash)
+	} else if trash := store.contractTrash(t, renewedTo); len(trash) != 1 {
+		t.Fatalf("expected 1 trashed sector on the renewed contract, got %v", trash)
+	}
+
+	// delete the renewed contract and assert its trash is deleted with it
+	if err := store.DeleteContract(renewedTo); err != nil {
+		t.Fatal(err)
+	}
+	assertTrashed(1)
 }
 
 func TestPruneExpiredContractElements(t *testing.T) {
@@ -917,19 +1036,19 @@ func TestPruneContractSectorsMap(t *testing.T) {
 	assertContracts([]types.FileContractID{c1, c2, c3})
 
 	// prune with a buffer of 3, should not prune anything
-	if err := store.PruneContractSectorsMap(3); err != nil {
+	if err := store.PruneContractSectorsMap(t.Context(), 3); err != nil {
 		t.Fatal(err)
 	}
 	assertContracts([]types.FileContractID{c1, c2, c3})
 
 	// prune with a buffer of 1, should prune c1 and c2
-	if err := store.PruneContractSectorsMap(1); err != nil {
+	if err := store.PruneContractSectorsMap(t.Context(), 1); err != nil {
 		t.Fatal(err)
 	}
 	assertContracts([]types.FileContractID{c3})
 
 	// prune with a buffer of 0 to prune c3 too
-	if err := store.PruneContractSectorsMap(0); err != nil {
+	if err := store.PruneContractSectorsMap(t.Context(), 0); err != nil {
 		t.Fatal(err)
 	}
 	assertContracts([]types.FileContractID{})
@@ -947,6 +1066,80 @@ func TestPruneContractSectorsMap(t *testing.T) {
 	}); err != nil {
 		t.Fatal(err)
 	}
+}
+
+// TestPruneContractSectorsMapBatches asserts that sectors are pruned across
+// multiple batches and that locked sectors are left for the next call.
+func TestPruneContractSectorsMapBatches(t *testing.T) {
+	store := initPostgres(t, zaptest.NewLogger(t).Named("postgres"))
+
+	// add a contract, the test revision expires at height 800
+	hk := store.addTestHost(t)
+	store.addTestContract(t, hk)
+	setScannedHeight(t, store, 800)
+
+	// pin enough sectors for multiple batches
+	const n = 2500
+	if err := store.transaction(func(ctx context.Context, tx *txn) error {
+		if _, err := tx.Exec(ctx, `
+			INSERT INTO sectors (sector_root, host_id, contract_sectors_map_id, next_integrity_check)
+			SELECT sha256(i::text::bytea), c.host_id, csm.id, NOW()
+			FROM generate_series(1, $1::int) i, contract_sectors_map csm
+			INNER JOIN contracts c ON c.contract_id = csm.contract_id`, n); err != nil {
+			return err
+		}
+		return incrementNumPinnedSectors(ctx, tx, n)
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	assertPruned := func(pinned, maps int64) {
+		t.Helper()
+		var gotPinned, gotMaps int64
+		if err := store.pool.QueryRow(t.Context(), `SELECT
+			(SELECT COUNT(*) FROM sectors WHERE contract_sectors_map_id IS NOT NULL),
+			(SELECT COUNT(*) FROM contract_sectors_map)`).Scan(&gotPinned, &gotMaps); err != nil {
+			t.Fatal(err)
+		} else if gotPinned != pinned || gotMaps != maps {
+			t.Fatalf("expected %d pinned sectors and %d maps, got %d and %d", pinned, maps, gotPinned, gotMaps)
+		}
+		stats, err := store.SectorStats()
+		if err != nil {
+			t.Fatal(err)
+		} else if stats.Pinned != pinned || stats.Unpinnable != n-pinned {
+			t.Fatalf("unexpected stats: %d pinned, %d unpinnable", stats.Pinned, stats.Unpinnable)
+		}
+	}
+	assertPruned(n, 1)
+
+	// a cancelled context stops pruning
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	if err := store.PruneContractSectorsMap(ctx, 0); !errors.Is(err, context.Canceled) {
+		t.Fatal("expected context.Canceled, got", err)
+	}
+	assertPruned(n, 1)
+
+	// lock a sector, pruning must not wait for it
+	tx, err := store.pool.Begin(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tx.Rollback(context.Background())
+	if _, err := tx.Exec(t.Context(), `SELECT 1 FROM sectors ORDER BY id LIMIT 1 FOR UPDATE`); err != nil {
+		t.Fatal(err)
+	} else if err := store.PruneContractSectorsMap(t.Context(), 0); err != nil {
+		t.Fatal(err)
+	}
+	assertPruned(1, 1)
+
+	// the next call prunes the rest
+	if err := tx.Rollback(t.Context()); err != nil {
+		t.Fatal(err)
+	} else if err := store.PruneContractSectorsMap(t.Context(), 0); err != nil {
+		t.Fatal(err)
+	}
+	assertPruned(0, 0)
 }
 
 // TestPruneContractSectorsMapDetachesHost asserts that pruning the sectors of
@@ -1030,7 +1223,7 @@ func TestPruneContractSectorsMapDetachesHost(t *testing.T) {
 
 	// advance past the expiration height plus the prune buffer and prune
 	setScannedHeight(t, store, 836)
-	if err := store.PruneContractSectorsMap(36); err != nil {
+	if err := store.PruneContractSectorsMap(t.Context(), 36); err != nil {
 		t.Fatal(err)
 	}
 
@@ -1512,6 +1705,45 @@ func TestUpdateNextPruned(t *testing.T) {
 		t.Fatalf("expected 1 contract, got %d", len(contracts))
 	} else if contracts[0].NextPrune.IsZero() {
 		t.Fatal("contract should be decorated with the next prune time")
+	}
+}
+
+func TestClaimContractForPruning(t *testing.T) {
+	store := initPostgres(t, zaptest.NewLogger(t).Named("postgres"))
+
+	// add a host with one contract that is up for pruning
+	hk := store.addTestHost(t)
+	fcid := store.addTestContract(t, hk)
+	if err := store.UpdateNextPrune(fcid, time.Now().Add(-time.Minute)); err != nil {
+		t.Fatal(err)
+	}
+
+	// assert the contract can be claimed
+	if claimed, err := store.ClaimContractForPruning(fcid, time.Hour); err != nil {
+		t.Fatal(err)
+	} else if !claimed {
+		t.Fatal("expected contract to be claimed")
+	}
+
+	// assert next_prune was pushed ~1h into the future
+	if contract, err := store.Contract(fcid); err != nil {
+		t.Fatal(err)
+	} else if d := time.Until(contract.NextPrune); d < 59*time.Minute || d > time.Hour {
+		t.Fatalf("expected next prune to be ~1h in the future, got %v", d)
+	}
+
+	// assert the contract can't be claimed again
+	if claimed, err := store.ClaimContractForPruning(fcid, time.Hour); err != nil {
+		t.Fatal(err)
+	} else if claimed {
+		t.Fatal("expected contract to not be claimed")
+	}
+
+	// assert unknown contracts can't be claimed
+	if claimed, err := store.ClaimContractForPruning(types.FileContractID{1}, time.Hour); err != nil {
+		t.Fatal(err)
+	} else if claimed {
+		t.Fatal("expected unknown contract to not be claimed")
 	}
 }
 
@@ -2227,7 +2459,7 @@ func BenchmarkContracts(b *testing.B) {
 	for _, limit := range apiLimits {
 		b.Run(fmt.Sprintf("contracts_for_funding_limit_%d", limit), func(b *testing.B) {
 			for b.Loop() {
-				_, err := store.ContractsForFunding(hosts[frand.Intn(len(hosts))], limit)
+				_, err := store.ContractsForFunding(hosts[frand.Intn(len(hosts))], maxContractSize, limit)
 				if err != nil {
 					b.Fatal(err)
 				}
@@ -2543,6 +2775,16 @@ func (s *Store) addTestContract(t testing.TB, hk types.PublicKey, fcids ...types
 		t.Fatal(err)
 	}
 	return fcid
+}
+
+// contractTrash returns the contract's trash.
+func (s *Store) contractTrash(t testing.TB, contractID types.FileContractID) map[types.Hash256]int64 {
+	t.Helper()
+	trash, err := s.ContractSectorTrash(contractID, math.MaxInt64, 100)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return trash
 }
 
 func newTestRevision(hk types.PublicKey) types.V2FileContract {

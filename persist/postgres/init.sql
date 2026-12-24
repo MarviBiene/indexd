@@ -50,8 +50,11 @@ CREATE TABLE accounts (
     description TEXT NOT NULL DEFAULT '',
     logo_url TEXT NOT NULL DEFAULT '',
     service_url TEXT NOT NULL DEFAULT '',
+    friendly_name TEXT NOT NULL DEFAULT '' CHECK (OCTET_LENGTH(friendly_name) <= 128), -- admin-assigned name
+    friendly_description TEXT NOT NULL DEFAULT '' CHECK (OCTET_LENGTH(friendly_description) <= 1024), -- admin-assigned description
     last_used TIMESTAMP WITH TIME ZONE NOT NULL DEFAULT NOW(),
-    deleted_at TIMESTAMP WITH TIME ZONE
+    deleted_at TIMESTAMP WITH TIME ZONE,
+    prune_skipped BOOLEAN NOT NULL DEFAULT FALSE -- set when pruning has removed everything but objects under a preservation hold
 );
 CREATE INDEX accounts_last_used_idx ON accounts(last_used);
 CREATE INDEX accounts_deleted_at_idx ON accounts(deleted_at);
@@ -130,7 +133,8 @@ CREATE INDEX account_hosts_account_id_consecutive_failed_funds_idx ON account_ho
 CREATE TABLE pools (
     id SERIAL PRIMARY KEY,
     connect_key_id INTEGER UNIQUE NOT NULL REFERENCES app_connect_keys(id) ON DELETE CASCADE,
-    pool_key BYTEA UNIQUE NOT NULL CHECK (LENGTH(pool_key) = 64)
+    pool_key BYTEA UNIQUE NOT NULL CHECK (LENGTH(pool_key) = 64),
+    accounts_seq BIGINT NOT NULL DEFAULT 1 -- bumped on every new account for the pool
 );
 
 CREATE TABLE pool_hosts (
@@ -139,6 +143,7 @@ CREATE TABLE pool_hosts (
     next_fund TIMESTAMP WITH TIME ZONE NOT NULL DEFAULT NOW(),
     consecutive_failed_funds INTEGER NOT NULL DEFAULT 0,
     sharing_attached BOOLEAN NOT NULL DEFAULT FALSE, -- whether the pool's derived sharing account has been attached on this host
+    attached_seq BIGINT NOT NULL DEFAULT 0, -- sequence of latest attached account
     CONSTRAINT pool_hosts_pk PRIMARY KEY (pool_id, host_id)
 );
 CREATE INDEX pool_hosts_host_id_next_fund_idx ON pool_hosts (host_id, next_fund);
@@ -328,7 +333,9 @@ CREATE INDEX contracts_formation_pending_idx ON contracts(formation) WHERE state
 
 CREATE TABLE contract_sectors_map (
     id SERIAL PRIMARY KEY,
-    contract_id BYTEA UNIQUE REFERENCES contracts(contract_id) NOT NULL
+    contract_id BYTEA UNIQUE REFERENCES contracts(contract_id) NOT NULL,
+    -- exclusive end of the roots pruning still has to backfill
+    prune_backfill_end BIGINT NOT NULL DEFAULT 0
 );
 CREATE INDEX contract_sectors_map_contract_id_idx ON contract_sectors_map(contract_id);
 
@@ -352,11 +359,17 @@ CREATE TABLE slabs (
 
     consecutive_failed_repairs SMALLINT NOT NULL DEFAULT 0 CHECK (consecutive_failed_repairs >= 0),
     next_repair_attempt TIMESTAMP WITH TIME ZONE NOT NULL DEFAULT NOW(),
-    unrecoverable BOOLEAN NOT NULL DEFAULT FALSE,
-    unrecoverable_reason TEXT,
-    CONSTRAINT slabs_unrecoverable_reason_check CHECK (unrecoverable = (unrecoverable_reason IS NOT NULL))
+    unrecoverable_since TIMESTAMP WITH TIME ZONE, -- start of the recovery window, the Unix epoch if the slab can never be fully repaired
+    unrecoverable_reason TEXT, -- set once the slab is taken out of the repair rotation
+    CONSTRAINT slabs_unrecoverable_reason_check CHECK (unrecoverable_reason IS NULL OR unrecoverable_since IS NOT NULL)
 );
 CREATE INDEX slabs_pinned_at_idx ON slabs(pinned_at ASC);
+CREATE INDEX slabs_unrecoverable_idx ON slabs(digest) WHERE unrecoverable_reason IS NOT NULL;
+
+CREATE TABLE slab_republish_queue (
+    id BIGSERIAL PRIMARY KEY,
+    slab_digest BYTEA NOT NULL
+);
 
 CREATE TABLE objects (
     id BIGSERIAL PRIMARY KEY,
@@ -368,11 +381,14 @@ CREATE TABLE objects (
     updated_at TIMESTAMP WITH TIME ZONE NOT NULL DEFAULT NOW(), -- allow sorting by update time
     encrypted_metadata BYTEA, -- user provided, encrypted metadata
     data_signature BYTEA UNIQUE NOT NULL CHECK(LENGTH(data_signature) = 64), -- signature of blake2b(object_key || encrypted_data_key)
-    meta_signature BYTEA UNIQUE NOT NULL CHECK(LENGTH(meta_signature) = 64) -- signature of blake2b(object ID || metadata key || encrypted_metadata)
+    meta_signature BYTEA UNIQUE NOT NULL CHECK(LENGTH(meta_signature) = 64), -- signature of blake2b(object ID || metadata key || encrypted_metadata)
+    size BIGINT NOT NULL CHECK(size >= 0) -- logical size of the object (object.Size())
 );
 
 -- object_key is unique per account
 CREATE UNIQUE INDEX objects_account_id_object_key_idx ON objects(account_id, object_key);
+-- speed up looking up which accounts pinned an object
+CREATE INDEX objects_object_key_idx ON objects(object_key);
 
 CREATE TABLE object_slabs (
     object_id BIGINT REFERENCES objects(id) ON DELETE CASCADE,
@@ -411,7 +427,8 @@ CREATE INDEX object_events_object_key_idx ON object_events(object_key);
 CREATE TABLE blocked_objects (
     object_key BYTEA PRIMARY KEY CHECK(LENGTH(object_key) = 32),
     reason TEXT NOT NULL,
-    created_at TIMESTAMP WITH TIME ZONE NOT NULL DEFAULT NOW()
+    created_at TIMESTAMP WITH TIME ZONE NOT NULL DEFAULT NOW(),
+    preserve_until TIMESTAMP WITH TIME ZONE -- end of the object's preservation hold, if it has one
 );
 
 -- fast sorting of the blocklist, most recently blocked first
@@ -533,6 +550,168 @@ AFTER DELETE ON shared_objects
 REFERENCING OLD TABLE AS old_rows
 FOR EACH STATEMENT EXECUTE FUNCTION shared_objects_maintain_totals();
 
+CREATE TABLE spaces (
+    id BIGSERIAL PRIMARY KEY,
+    space_key BYTEA UNIQUE NOT NULL CHECK(LENGTH(space_key) = 32), -- public identifier, not the encryption key
+    owner_account_id INTEGER NOT NULL REFERENCES accounts(id), -- pins count against this account's quota
+    signature BYTEA NOT NULL CHECK(LENGTH(signature) = 64),
+    encrypted_name BYTEA,
+    encrypted_metadata BYTEA, -- user provided, encrypted space metadata
+    object_count BIGINT NOT NULL DEFAULT 0 CHECK(object_count >= 0),
+    size BIGINT NOT NULL DEFAULT 0 CHECK(size >= 0),
+    pinned_data BIGINT NOT NULL DEFAULT 0 CHECK(pinned_data >= 0),
+    pinned_size BIGINT NOT NULL DEFAULT 0 CHECK(pinned_size >= 0),
+    created_at TIMESTAMP WITH TIME ZONE NOT NULL DEFAULT NOW(),
+    updated_at TIMESTAMP WITH TIME ZONE NOT NULL DEFAULT NOW()
+);
+CREATE INDEX spaces_owner_account_id_idx ON spaces(owner_account_id);
+
+-- Permissions are additive: 1 = read, 2 = read + write,
+-- 3 = read + write + delete, 4 = read + write + delete + admin.
+CREATE TABLE space_invitations (
+    space_id BIGINT NOT NULL REFERENCES spaces(id) ON DELETE CASCADE,
+    account_id INTEGER NOT NULL REFERENCES accounts(id) ON DELETE CASCADE,
+    inviter_account_id INTEGER NOT NULL REFERENCES accounts(id),
+    permission_level SMALLINT NOT NULL DEFAULT 1 CHECK(permission_level BETWEEN 1 AND 4),
+    encrypted_key BYTEA NOT NULL CHECK(LENGTH(encrypted_key) = 72), -- space encryption key wrapped with HKDF(inviter/recipient DH secret, space_key, "invitationKey")
+    signature BYTEA NOT NULL CHECK(LENGTH(signature) = 64),
+    expires_at TIMESTAMP WITH TIME ZONE NOT NULL,
+    created_at TIMESTAMP WITH TIME ZONE NOT NULL,
+    PRIMARY KEY (space_id, account_id)
+);
+CREATE INDEX space_invitations_account_id_idx ON space_invitations(account_id);
+CREATE INDEX space_invitations_inviter_account_id_idx ON space_invitations(inviter_account_id);
+
+CREATE TABLE space_members (
+    space_id BIGINT NOT NULL REFERENCES spaces(id) ON DELETE CASCADE,
+    account_id INTEGER NOT NULL REFERENCES accounts(id) ON DELETE CASCADE,
+    invited_by BYTEA NOT NULL CHECK(LENGTH(invited_by) = 32),
+    invited_at TIMESTAMP WITH TIME ZONE NOT NULL,
+    permission_level SMALLINT NOT NULL DEFAULT 1 CHECK(permission_level BETWEEN 1 AND 5),
+    encrypted_key BYTEA NOT NULL CHECK(LENGTH(encrypted_key) = 72), -- space encryption key wrapped with HKDF(member app key, space_key, "memberKey")
+    created_at TIMESTAMP WITH TIME ZONE NOT NULL DEFAULT NOW(),
+    updated_at TIMESTAMP WITH TIME ZONE NOT NULL DEFAULT NOW(),
+    PRIMARY KEY (space_id, account_id)
+);
+CREATE INDEX space_members_account_id_idx ON space_members(account_id);
+
+CREATE TABLE space_objects (
+    id BIGSERIAL PRIMARY KEY,
+    space_id BIGINT NOT NULL REFERENCES spaces(id) ON DELETE CASCADE,
+    object_key BYTEA NOT NULL CHECK(LENGTH(object_key) = 32),
+    encrypted_data_key BYTEA NOT NULL CHECK(LENGTH(encrypted_data_key) = 72), -- data encryption key wrapped with the space encryption key
+    encrypted_meta_key BYTEA CHECK(LENGTH(encrypted_meta_key) = 72), -- metadata encryption key wrapped with the space encryption key
+    encrypted_metadata BYTEA,
+    data_signature BYTEA NOT NULL CHECK(LENGTH(data_signature) = 64),
+    meta_signature BYTEA NOT NULL CHECK(LENGTH(meta_signature) = 64),
+    size BIGINT NOT NULL CHECK(size >= 0), -- logical size of the object (object.Size())
+    pinned_data BIGINT NOT NULL CHECK(pinned_data >= 0),
+    pinned_size BIGINT NOT NULL CHECK(pinned_size >= 0),
+    created_at TIMESTAMP WITH TIME ZONE NOT NULL DEFAULT NOW(),
+    updated_at TIMESTAMP WITH TIME ZONE NOT NULL DEFAULT NOW(),
+    UNIQUE (space_id, object_key)
+);
+CREATE INDEX space_objects_object_key_idx ON space_objects(object_key);
+
+CREATE FUNCTION space_objects_maintain_totals() RETURNS TRIGGER AS $$
+BEGIN
+    IF (TG_OP = 'INSERT') THEN
+        UPDATE spaces SET
+            object_count = spaces.object_count + agg.object_count,
+            size = spaces.size + agg.size,
+            pinned_data = spaces.pinned_data + agg.pinned_data,
+            pinned_size = spaces.pinned_size + agg.pinned_size,
+            updated_at = NOW()
+        FROM (
+            SELECT space_id,
+                COUNT(*) AS object_count,
+                SUM(size) AS size,
+                SUM(pinned_data) AS pinned_data,
+                SUM(pinned_size) AS pinned_size
+            FROM new_rows
+            GROUP BY space_id
+        ) agg
+        WHERE spaces.id = agg.space_id;
+    ELSIF (TG_OP = 'UPDATE') THEN
+        UPDATE spaces SET
+            object_count = spaces.object_count + agg.object_count,
+            size = spaces.size + agg.size,
+            pinned_data = spaces.pinned_data + agg.pinned_data,
+            pinned_size = spaces.pinned_size + agg.pinned_size,
+            updated_at = NOW()
+        FROM (
+            SELECT space_id,
+                SUM(object_count) AS object_count,
+                SUM(size) AS size,
+                SUM(pinned_data) AS pinned_data,
+                SUM(pinned_size) AS pinned_size
+            FROM (
+                SELECT space_id, 1 AS object_count, size, pinned_data, pinned_size FROM new_rows
+                UNION ALL
+                SELECT space_id, -1, -size, -pinned_data, -pinned_size FROM old_rows
+            ) deltas
+            GROUP BY space_id
+        ) agg
+        WHERE spaces.id = agg.space_id;
+    ELSIF (TG_OP = 'DELETE') THEN
+        UPDATE spaces SET
+            object_count = spaces.object_count - agg.object_count,
+            size = spaces.size - agg.size,
+            pinned_data = spaces.pinned_data - agg.pinned_data,
+            pinned_size = spaces.pinned_size - agg.pinned_size,
+            updated_at = NOW()
+        FROM (
+            SELECT space_id,
+                COUNT(*) AS object_count,
+                SUM(size) AS size,
+                SUM(pinned_data) AS pinned_data,
+                SUM(pinned_size) AS pinned_size
+            FROM old_rows
+            GROUP BY space_id
+        ) agg
+        WHERE spaces.id = agg.space_id;
+    END IF;
+    RETURN NULL;
+END;
+$$ LANGUAGE plpgsql;
+
+CREATE TRIGGER space_objects_maintain_totals_insert
+AFTER INSERT ON space_objects
+REFERENCING NEW TABLE AS new_rows
+FOR EACH STATEMENT EXECUTE FUNCTION space_objects_maintain_totals();
+
+CREATE TRIGGER space_objects_maintain_totals_update
+AFTER UPDATE ON space_objects
+REFERENCING OLD TABLE AS old_rows NEW TABLE AS new_rows
+FOR EACH STATEMENT EXECUTE FUNCTION space_objects_maintain_totals();
+
+CREATE TRIGGER space_objects_maintain_totals_delete
+AFTER DELETE ON space_objects
+REFERENCING OLD TABLE AS old_rows
+FOR EACH STATEMENT EXECUTE FUNCTION space_objects_maintain_totals();
+
+CREATE TABLE space_object_events (
+    space_id BIGINT NOT NULL REFERENCES spaces(id) ON DELETE CASCADE,
+    object_key BYTEA NOT NULL CHECK(LENGTH(object_key) = 32),
+    was_deleted BOOLEAN NOT NULL,
+    updated_at TIMESTAMP WITH TIME ZONE,
+    PRIMARY KEY (space_id, object_key)
+);
+CREATE INDEX space_object_events_cursor_idx ON space_object_events(space_id, updated_at, object_key);
+CREATE INDEX space_object_events_unpublished_idx ON space_object_events(space_id, object_key) WHERE updated_at IS NULL;
+CREATE INDEX space_object_events_object_key_idx ON space_object_events(object_key);
+
+CREATE TABLE space_object_slabs (
+    object_id BIGINT NOT NULL REFERENCES space_objects(id) ON DELETE CASCADE,
+    slab_digest BYTEA NOT NULL REFERENCES slabs(digest) ON DELETE RESTRICT,
+    slab_index INTEGER NOT NULL, -- index within corresponding object to retrieve slabs in right order
+    slab_offset INTEGER NOT NULL, -- offset within slab
+    slab_length INTEGER NOT NULL, -- length of object data within slab
+    PRIMARY KEY (object_id, slab_digest, slab_index)
+);
+CREATE INDEX space_object_slabs_slab_digest_idx ON space_object_slabs(slab_digest);
+CREATE INDEX space_object_slabs_object_id_slab_index_idx ON space_object_slabs(object_id, slab_index ASC);
+
 CREATE TABLE account_slabs (
     account_id INTEGER REFERENCES accounts(id) NOT NULL, -- account that owns slab
     slab_id BIGSERIAL REFERENCES slabs(id) NOT NULL,
@@ -541,6 +720,17 @@ CREATE TABLE account_slabs (
 
 -- speed up query used when unpinning slabs
 CREATE INDEX account_slabs_slab_id_idx ON account_slabs(slab_id);
+
+CREATE TABLE space_slabs (
+    space_id BIGINT NOT NULL REFERENCES spaces(id) ON DELETE CASCADE,
+    account_id INTEGER NOT NULL,
+    slab_id BIGINT NOT NULL,
+    uploader_account_id INTEGER REFERENCES accounts(id) ON DELETE SET NULL,
+    PRIMARY KEY (space_id, slab_id),
+    FOREIGN KEY (account_id, slab_id) REFERENCES account_slabs(account_id, slab_id) ON DELETE CASCADE
+);
+CREATE INDEX space_slabs_account_id_slab_id_idx ON space_slabs(account_id, slab_id);
+CREATE INDEX space_slabs_uploader_account_id_slab_id_idx ON space_slabs(uploader_account_id, slab_id);
 
 CREATE TABLE slab_deletion_queue (
     id BIGSERIAL PRIMARY KEY,
@@ -567,13 +757,13 @@ CREATE TABLE sectors (
 
 CREATE TABLE stats (
     stat_name TEXT PRIMARY KEY NOT NULL,
-    stat_value BIGINT NOT NULL DEFAULT 0 CHECK (stat_value >= 0)
+    stat_value NUMERIC(50,0) NOT NULL DEFAULT 0 CHECK (stat_value >= 0)
 );
 
 CREATE TABLE stats_deltas (
     id BIGSERIAL PRIMARY KEY,
     stat_name TEXT NOT NULL REFERENCES stats(stat_name),
-    stat_delta BIGINT NOT NULL
+    stat_delta NUMERIC(50,0) NOT NULL
 );
 
 -- speed up summing pending stats deltas for a particular stat
@@ -592,12 +782,12 @@ DECLARE
     new_stuck INT := 0;
 BEGIN
     IF (TG_OP <> 'INSERT') THEN
-        old_unrecoverable := OLD.unrecoverable::int;
-        old_stuck := slab_is_stuck(OLD.consecutive_failed_repairs, OLD.unrecoverable)::int;
+        old_unrecoverable := (OLD.unrecoverable_reason IS NOT NULL)::int;
+        old_stuck := slab_is_stuck(OLD.consecutive_failed_repairs, OLD.unrecoverable_reason IS NOT NULL)::int;
     END IF;
     IF (TG_OP <> 'DELETE') THEN
-        new_unrecoverable := NEW.unrecoverable::int;
-        new_stuck := slab_is_stuck(NEW.consecutive_failed_repairs, NEW.unrecoverable)::int;
+        new_unrecoverable := (NEW.unrecoverable_reason IS NOT NULL)::int;
+        new_stuck := slab_is_stuck(NEW.consecutive_failed_repairs, NEW.unrecoverable_reason IS NOT NULL)::int;
     END IF;
 
     INSERT INTO stats_deltas (stat_name, stat_delta)
@@ -614,20 +804,32 @@ $$ LANGUAGE plpgsql;
 -- upserts that leave both counters alone from reaching the function
 CREATE TRIGGER slabs_maintain_repair_stats_insert
 AFTER INSERT ON slabs FOR EACH ROW
-WHEN (NEW.unrecoverable OR slab_is_stuck(NEW.consecutive_failed_repairs, NEW.unrecoverable))
+WHEN (NEW.unrecoverable_reason IS NOT NULL OR slab_is_stuck(NEW.consecutive_failed_repairs, NEW.unrecoverable_reason IS NOT NULL))
 EXECUTE FUNCTION slabs_maintain_repair_stats();
 
 CREATE TRIGGER slabs_maintain_repair_stats_update
-AFTER UPDATE OF unrecoverable, consecutive_failed_repairs ON slabs FOR EACH ROW
-WHEN (OLD.unrecoverable IS DISTINCT FROM NEW.unrecoverable
-   OR slab_is_stuck(OLD.consecutive_failed_repairs, OLD.unrecoverable)
-      IS DISTINCT FROM slab_is_stuck(NEW.consecutive_failed_repairs, NEW.unrecoverable))
+AFTER UPDATE OF unrecoverable_reason, consecutive_failed_repairs ON slabs FOR EACH ROW
+WHEN ((OLD.unrecoverable_reason IS NULL) IS DISTINCT FROM (NEW.unrecoverable_reason IS NULL)
+   OR slab_is_stuck(OLD.consecutive_failed_repairs, OLD.unrecoverable_reason IS NOT NULL)
+      IS DISTINCT FROM slab_is_stuck(NEW.consecutive_failed_repairs, NEW.unrecoverable_reason IS NOT NULL))
 EXECUTE FUNCTION slabs_maintain_repair_stats();
 
 CREATE TRIGGER slabs_maintain_repair_stats_delete
 AFTER DELETE ON slabs FOR EACH ROW
-WHEN (OLD.unrecoverable OR slab_is_stuck(OLD.consecutive_failed_repairs, OLD.unrecoverable))
+WHEN (OLD.unrecoverable_reason IS NOT NULL OR slab_is_stuck(OLD.consecutive_failed_repairs, OLD.unrecoverable_reason IS NOT NULL))
 EXECUTE FUNCTION slabs_maintain_repair_stats();
+
+CREATE FUNCTION slabs_queue_republish() RETURNS TRIGGER AS $$
+BEGIN
+    INSERT INTO slab_republish_queue (slab_digest) VALUES (NEW.digest);
+    RETURN NULL;
+END;
+$$ LANGUAGE plpgsql;
+
+CREATE TRIGGER slabs_queue_republish
+AFTER UPDATE OF unrecoverable_reason ON slabs FOR EACH ROW
+WHEN ((OLD.unrecoverable_reason IS NULL) IS DISTINCT FROM (NEW.unrecoverable_reason IS NULL))
+EXECUTE FUNCTION slabs_queue_republish();
 
 -- quick lookup of sectors that failed the integrity checks too many times
 CREATE INDEX sectors_consecutive_failed_checks_idx ON sectors(host_id, consecutive_failed_checks) WHERE consecutive_failed_checks > 0;
@@ -674,3 +876,65 @@ CREATE UNIQUE INDEX slab_sectors_slab_id_slab_index_idx ON slab_sectors(slab_id,
 
 -- speeds up finding sectors for deletion when unpinning slabs
 CREATE UNIQUE INDEX slab_sectors_sector_id_slab_id_idx ON slab_sectors(sector_id, slab_id);
+
+CREATE TABLE sector_trash (
+    id BIGSERIAL PRIMARY KEY,
+    contract_sectors_map_id INTEGER NOT NULL REFERENCES contract_sectors_map(id) ON DELETE CASCADE,
+    sector_root BYTEA NOT NULL,
+    UNIQUE (contract_sectors_map_id, sector_root)
+);
+CREATE INDEX sector_trash_contract_sectors_map_id_id_idx ON sector_trash(contract_sectors_map_id, id);
+
+-- trash sectors when they are unpinned or deleted, trashing an existing entry
+-- again gives it a new ID so a running pruning walk doesn't delete it
+CREATE FUNCTION sectors_maintain_trash() RETURNS TRIGGER AS $$
+BEGIN
+    IF (TG_OP = 'UPDATE') THEN
+        INSERT INTO sector_trash (contract_sectors_map_id, sector_root)
+        VALUES (OLD.contract_sectors_map_id, OLD.sector_root)
+        ON CONFLICT (contract_sectors_map_id, sector_root) DO UPDATE SET id = EXCLUDED.id;
+    ELSIF (TG_OP = 'DELETE') THEN
+        INSERT INTO sector_trash (contract_sectors_map_id, sector_root)
+        SELECT contract_sectors_map_id, sector_root FROM old_rows WHERE contract_sectors_map_id IS NOT NULL
+        ON CONFLICT (contract_sectors_map_id, sector_root) DO UPDATE SET id = EXCLUDED.id;
+    END IF;
+    RETURN NULL;
+END;
+$$ LANGUAGE plpgsql;
+
+-- skipped when the caller records the trash or deletes its contract sectors map
+CREATE TRIGGER sectors_maintain_trash_update
+AFTER UPDATE OF contract_sectors_map_id ON sectors FOR EACH ROW
+WHEN (OLD.contract_sectors_map_id IS NOT NULL
+    AND OLD.contract_sectors_map_id IS DISTINCT FROM NEW.contract_sectors_map_id
+    AND current_setting('indexd.skip_sector_trash', TRUE) IS DISTINCT FROM 'on')
+EXECUTE FUNCTION sectors_maintain_trash();
+
+CREATE TRIGGER sectors_maintain_trash_delete
+AFTER DELETE ON sectors
+REFERENCING OLD TABLE AS old_rows
+FOR EACH STATEMENT EXECUTE FUNCTION sectors_maintain_trash();
+
+-- maintain the trashed sectors counter
+CREATE FUNCTION sector_trash_maintain_stats() RETURNS TRIGGER AS $$
+BEGIN
+    IF (TG_OP = 'INSERT') THEN
+        INSERT INTO stats_deltas (stat_name, stat_delta)
+        SELECT 'num_trashed_sectors', COUNT(*) FROM new_rows HAVING COUNT(*) > 0;
+    ELSIF (TG_OP = 'DELETE') THEN
+        INSERT INTO stats_deltas (stat_name, stat_delta)
+        SELECT 'num_trashed_sectors', -COUNT(*) FROM old_rows HAVING COUNT(*) > 0;
+    END IF;
+    RETURN NULL;
+END;
+$$ LANGUAGE plpgsql;
+
+CREATE TRIGGER sector_trash_maintain_stats_insert
+AFTER INSERT ON sector_trash
+REFERENCING NEW TABLE AS new_rows
+FOR EACH STATEMENT EXECUTE FUNCTION sector_trash_maintain_stats();
+
+CREATE TRIGGER sector_trash_maintain_stats_delete
+AFTER DELETE ON sector_trash
+REFERENCING OLD TABLE AS old_rows
+FOR EACH STATEMENT EXECUTE FUNCTION sector_trash_maintain_stats();

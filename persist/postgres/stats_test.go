@@ -21,6 +21,36 @@ import (
 	"lukechampine.com/frand"
 )
 
+func TestObjectStats(t *testing.T) {
+	store := initPostgres(t, zaptest.NewLogger(t).Named("postgres"))
+	owner := proto.Account(types.GeneratePrivateKey().PublicKey())
+	store.addTestAccount(t, types.PublicKey(owner))
+	key := store.addTestSpace(t, owner).PublicKey()
+	hk := store.addTestHost(t)
+	store.addTestContract(t, hk)
+
+	store.assertUnpublishedEvents(t, 0)
+	obj := store.pinTestObject(t, owner, hk)
+	store.assertUnpublishedEvents(t, 1)
+	if err := store.PinSpaceObject(owner, key, obj.PinRequest()); err != nil {
+		t.Fatal(err)
+	}
+	store.assertUnpublishedEvents(t, 2)
+	store.publishEvents(t)
+	store.assertUnpublishedEvents(t, 0)
+
+	if err := store.DeleteSpaceObject(owner, key, obj.ID()); err != nil {
+		t.Fatal(err)
+	}
+	store.assertUnpublishedEvents(t, 1)
+	if err := store.PinObject(owner, obj.PinRequest()); err != nil {
+		t.Fatal(err)
+	}
+	store.assertUnpublishedEvents(t, 2)
+	store.publishEvents(t)
+	store.assertUnpublishedEvents(t, 0)
+}
+
 func TestSectorStatsNumSlabs(t *testing.T) {
 	store := initPostgres(t, zaptest.NewLogger(t).Named("postgres"))
 
@@ -155,96 +185,127 @@ func TestSlabRepairStats(t *testing.T) {
 	assertStats(1, 0)
 }
 
-func TestSectorMigrationQueueStats(t *testing.T) {
+// TestSlabRecoveryStats asserts the repair stats track the recovery window.
+func TestSlabRecoveryStats(t *testing.T) {
 	store := initPostgres(t, zaptest.NewLogger(t).Named("postgres"))
 
+	// add account, host, contract and slab
 	account := proto.Account{1}
 	store.addTestAccount(t, types.PublicKey(account))
 	hk := store.addTestHost(t)
 	store.addTestContract(t, hk)
+	slab := newTestSlab(hk)
+	id := store.pinTestSlabs(t, account, slab)[0]
 
-	slabID := store.pinTestSlab(t, account, 1, []types.PublicKey{hk, hk, hk, hk, hk, hk})
-
-	markLost := func(n int) {
+	assertStats := func(unrecoverable, stuck int64) {
 		t.Helper()
-		_, err := store.pool.Exec(t.Context(), `
-UPDATE sectors
-SET host_id = NULL
-WHERE id IN (
-	SELECT ss.sector_id
-	FROM slab_sectors ss
-	INNER JOIN slabs sl ON sl.id = ss.slab_id
-	INNER JOIN sectors sec ON sec.id = ss.sector_id
-	WHERE sl.digest = $1 AND sec.host_id IS NOT NULL
-	ORDER BY ss.sector_id
-	LIMIT $2
-)
-`, sqlHash256(slabID), n)
+		stats, err := store.SectorStats()
 		if err != nil {
+			t.Fatal(err)
+		} else if stats.UnrecoverableSlabs != unrecoverable {
+			t.Fatalf("expected %d unrecoverable slabs, got %d", unrecoverable, stats.UnrecoverableSlabs)
+		} else if stats.StuckSlabs != stuck {
+			t.Fatalf("expected %d stuck slabs, got %d", stuck, stats.StuckSlabs)
+		}
+	}
+	recordFailure := func() {
+		t.Helper()
+		if _, err := store.RecordFailedSlabRecovery(id, "shard recovery failed"); err != nil {
 			t.Fatal(err)
 		}
 	}
-
-	assertQueue := func(degraded, waiting, toMigrate, ready, deferred, sectors, retrying int64) {
+	// loseAllSectors marks the slab's sectors lost so failed recoveries count
+	loseAllSectors := func() {
 		t.Helper()
-		stats, err := store.SectorStats(5)
-		if err != nil {
+		roots := make([]types.Hash256, 0, len(slab.Sectors))
+		for _, sector := range slab.Sectors {
+			roots = append(roots, sector.Root)
+		}
+		if err := store.MarkSectorsLost(hk, roots); err != nil {
 			t.Fatal(err)
-		} else if stats.RepairThreshold != 5 {
-			t.Fatalf("expected repair threshold 5, got %d", stats.RepairThreshold)
-		} else if stats.DegradedSlabs != degraded {
-			t.Fatalf("expected %d degraded slabs, got %d", degraded, stats.DegradedSlabs)
-		} else if stats.WaitingForThresholdSlabs != waiting {
-			t.Fatalf("expected %d slabs waiting for threshold, got %d", waiting, stats.WaitingForThresholdSlabs)
-		} else if stats.ToMigrateSlabs != toMigrate {
-			t.Fatalf("expected %d slabs to migrate, got %d", toMigrate, stats.ToMigrateSlabs)
-		} else if stats.ReadyToMigrateSlabs != ready {
-			t.Fatalf("expected %d ready-to-migrate slabs, got %d", ready, stats.ReadyToMigrateSlabs)
-		} else if stats.DeferredMigrationSlabs != deferred {
-			t.Fatalf("expected %d deferred migration slabs, got %d", deferred, stats.DeferredMigrationSlabs)
-		} else if stats.DegradedSectors != sectors {
-			t.Fatalf("expected %d degraded sectors, got %d", sectors, stats.DegradedSectors)
-		} else if stats.RetryingSlabs != retrying {
-			t.Fatalf("expected %d retrying slabs, got %d", retrying, stats.RetryingSlabs)
 		}
 	}
-
-	assertQueue(0, 0, 0, 0, 0, 0, 0)
-
-	// Four bad sectors are visible as degraded but remain below threshold 5.
-	markLost(4)
-	assertQueue(1, 1, 0, 0, 0, 4, 0)
-
-	// The fifth bad sector makes the slab migration-eligible.
-	markLost(1)
-	assertQueue(1, 0, 1, 1, 0, 5, 0)
-
-	// Failed attempts remain in the migration queue and surface as retries.
-	if err := store.MarkSlabRepaired(slabID, false); err != nil {
-		t.Fatal(err)
+	nextRepairAttempt := func() (next time.Time) {
+		t.Helper()
+		if err := store.pool.QueryRow(t.Context(), `SELECT next_repair_attempt FROM slabs WHERE digest = $1`, sqlHash256(id)).Scan(&next); err != nil {
+			t.Fatal(err)
+		}
+		return
 	}
-	assertQueue(1, 0, 1, 0, 1, 5, 1)
-
-	if err := store.MarkSlabRepaired(slabID, false); err != nil {
-		t.Fatal(err)
-	}
-	assertQueue(1, 0, 1, 0, 1, 5, 1)
-	if stats, err := store.SectorStats(5); err != nil {
-		t.Fatal(err)
-	} else if stats.StuckSlabs != 1 {
-		t.Fatalf("expected one stuck slab, got %d", stats.StuckSlabs)
+	// exhaustRecoveryWindow records failed recoveries spanning the whole
+	// recovery window
+	exhaustRecoveryWindow := func() {
+		t.Helper()
+		recordFailure()
+		store.backdateRecoveryWindow(t, id, slabs.RecoveryWindow)
+		recordFailure()
 	}
 
-	// Unrecoverable slabs leave the migration queue and are counted separately.
-	if err := store.MarkSlabUnrecoverable(slabID, "test"); err != nil {
+	// the slab is stuck after two failed repairs
+	for range 2 {
+		if err := store.MarkSlabRepaired(id, false); err != nil {
+			t.Fatal(err)
+		}
+	}
+	assertStats(0, 1)
+
+	// failures within the recovery window leave the slab stuck, even after
+	// flushing
+	loseAllSectors()
+	for range 2 {
+		recordFailure()
+		assertStats(0, 1)
+	}
+	if _, err := store.FlushStatsDelta(1000); err != nil {
 		t.Fatal(err)
 	}
-	assertQueue(0, 0, 0, 0, 0, 0, 0)
-	if stats, err := store.SectorStats(5); err != nil {
-		t.Fatal(err)
-	} else if stats.UnrecoverableSlabs != 1 {
-		t.Fatalf("expected one unrecoverable slab, got %d", stats.UnrecoverableSlabs)
+	assertStats(0, 1)
+
+	// re-pinning a slab that is still in the repair rotation leaves its repair
+	// state alone, so a claimed slab isn't handed out again
+	before := nextRepairAttempt()
+	store.pinTestSlabs(t, account, slab)
+	assertStats(0, 1)
+	if after := nextRepairAttempt(); !after.Equal(before) {
+		t.Fatalf("expected next repair attempt %v to be kept, got %v", before, after)
 	}
+	loseAllSectors()
+
+	// the first failure after the recovery window has passed marks the slab
+	// unrecoverable
+	exhaustRecoveryWindow()
+	assertStats(1, 0)
+	recordFailure()
+	assertStats(1, 0)
+
+	// a later repair, even a failed one, puts it back into the repair rotation
+	if err := store.MarkSlabRepaired(id, false); err != nil {
+		t.Fatal(err)
+	}
+	assertStats(0, 1)
+
+	// a slab that can never be fully repaired counts immediately
+	recordFailure()
+	if err := store.MarkSlabUnrecoverable(id, "shard root mismatch"); err != nil {
+		t.Fatal(err)
+	}
+	assertStats(1, 0)
+	recordFailure()
+	assertStats(1, 0)
+
+	// re-pinning revives the slab
+	store.pinTestSlabs(t, account, slab)
+	assertStats(0, 0)
+
+	// deleting an unrecoverable slab removes it from the count
+	loseAllSectors()
+	exhaustRecoveryWindow()
+	assertStats(1, 0)
+	if err := store.UnpinSlab(account, id); err != nil {
+		t.Fatal(err)
+	}
+	store.pruneAllDeletedSlabs(t)
+	assertStats(0, 0)
 }
 
 func TestFlushStatsDelta(t *testing.T) {
@@ -655,6 +716,99 @@ func TestAccountStatsRegistered(t *testing.T) {
 			t.Fatalf("expected %d accounts, got %d", expected, stats.Registered)
 		}
 	}
+}
+
+func TestAccountStatsFunding(t *testing.T) {
+	store := initPostgres(t, zaptest.NewLogger(t).Named("postgres"))
+	assertFunding := func(active, ready uint64) {
+		t.Helper()
+		stats, err := store.AccountStats()
+		if err != nil {
+			t.Fatal(err)
+		} else if stats.Active != active || stats.Ready != ready {
+			t.Fatalf("expected active=%d ready=%d, got %+v", active, ready, stats)
+		}
+	}
+	assertFunding(0, 0)
+
+	connectKey, poolKey := store.addTestAppConnectKey(t)
+	ak := types.GeneratePrivateKey().PublicKey()
+	store.addTestAccountForKey(t, connectKey, ak)
+	pending := types.GeneratePrivateKey().PublicKey()
+	store.addTestAccount(t, pending)
+	assertFunding(2, 0)
+
+	// funding the same host directly and through a pool must only count once
+	var direct []accounts.HostAccount
+	for range accounts.ReadyHostThreshold - 1 {
+		hk := store.addTestHost(t)
+		direct = append(direct, accounts.HostAccount{
+			AccountKey: proto.Account(ak),
+			HostKey:    hk,
+			NextFund:   time.Now().Add(time.Hour),
+		})
+		if err := store.UpdateHostPools([]accounts.HostPool{{
+			PoolKey:  poolKey,
+			HostKey:  hk,
+			NextFund: time.Now().Add(time.Hour),
+		}}); err != nil {
+			t.Fatal(err)
+		} else if err := store.InsertPoolAttachments(hk, []accounts.PendingAttachment{{
+			AccountKey: proto.Account(ak), PoolKey: poolKey,
+		}}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := store.UpdateHostAccounts(direct); err != nil {
+		t.Fatal(err)
+	}
+	assertFunding(2, 0)
+
+	// a funded pool must be attached before it contributes to readiness
+	hk := store.addTestHost(t)
+	pool := []accounts.HostPool{{PoolKey: poolKey, HostKey: hk, NextFund: time.Now().Add(time.Hour)}}
+	if err := store.UpdateHostPools(pool); err != nil {
+		t.Fatal(err)
+	}
+	assertFunding(2, 0)
+	if err := store.InsertPoolAttachments(hk, []accounts.PendingAttachment{{
+		AccountKey: proto.Account(ak), PoolKey: poolKey,
+	}}); err != nil {
+		t.Fatal(err)
+	}
+	assertFunding(2, 1)
+
+	// a failed pool funding makes the account pending again
+	pool[0].ConsecutiveFailedFunds = 1
+	if err := store.UpdateHostPools(pool); err != nil {
+		t.Fatal(err)
+	}
+	assertFunding(2, 0)
+
+	// direct funding on the remaining host restores readiness
+	if err := store.UpdateHostAccounts([]accounts.HostAccount{{
+		AccountKey: proto.Account(ak), HostKey: hk, NextFund: time.Now().Add(time.Hour),
+	}}); err != nil {
+		t.Fatal(err)
+	}
+	assertFunding(2, 1)
+
+	// inactive and soft-deleted accounts do not contribute to either gauge
+	if _, err := store.pool.Exec(t.Context(), `UPDATE accounts SET last_used = $1 WHERE public_key = $2`,
+		time.Now().Add(-accounts.AccountActivityThreshold-time.Hour), sqlPublicKey(ak)); err != nil {
+		t.Fatal(err)
+	}
+	assertFunding(1, 0)
+	if err := store.DeleteAccount(proto.Account(pending)); err != nil {
+		t.Fatal(err)
+	}
+	assertFunding(0, 0)
+	if exists, err := store.HasAccount(ak); err != nil {
+		t.Fatal(err)
+	} else if !exists {
+		t.Fatal("expected account to exist")
+	}
+	assertFunding(1, 1)
 }
 
 func TestAppStats(t *testing.T) {
@@ -1221,5 +1375,97 @@ func TestConnectKeyStats(t *testing.T) {
 		t.Fatalf("expected default quota with 2 keys, got %q with %d", stats.Quotas[0].Quota, stats.Quotas[0].Total)
 	} else if stats.Quotas[1].Quota != "premium" || stats.Quotas[1].Total != 2 {
 		t.Fatalf("expected premium quota with 2 keys, got %q with %d", stats.Quotas[1].Quota, stats.Quotas[1].Total)
+	}
+}
+
+func TestSectorMigrationQueueStats(t *testing.T) {
+	store := initPostgres(t, zaptest.NewLogger(t).Named("postgres"))
+
+	account := proto.Account{1}
+	store.addTestAccount(t, types.PublicKey(account))
+	hk := store.addTestHost(t)
+	store.addTestContract(t, hk)
+
+	slabID := store.pinTestSlab(t, account, 1, []types.PublicKey{hk, hk, hk, hk, hk, hk})
+
+	markLost := func(n int) {
+		t.Helper()
+		_, err := store.pool.Exec(t.Context(), `
+UPDATE sectors
+SET host_id = NULL
+WHERE id IN (
+	SELECT ss.sector_id
+	FROM slab_sectors ss
+	INNER JOIN slabs sl ON sl.id = ss.slab_id
+	INNER JOIN sectors sec ON sec.id = ss.sector_id
+	WHERE sl.digest = $1 AND sec.host_id IS NOT NULL
+	ORDER BY ss.sector_id
+	LIMIT $2
+)
+`, sqlHash256(slabID), n)
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	assertQueue := func(degraded, waiting, toMigrate, ready, deferred, sectors, retrying int64) {
+		t.Helper()
+		stats, err := store.SectorStats(5)
+		if err != nil {
+			t.Fatal(err)
+		} else if stats.RepairThreshold != 5 {
+			t.Fatalf("expected repair threshold 5, got %d", stats.RepairThreshold)
+		} else if stats.DegradedSlabs != degraded {
+			t.Fatalf("expected %d degraded slabs, got %d", degraded, stats.DegradedSlabs)
+		} else if stats.WaitingForThresholdSlabs != waiting {
+			t.Fatalf("expected %d slabs waiting for threshold, got %d", waiting, stats.WaitingForThresholdSlabs)
+		} else if stats.ToMigrateSlabs != toMigrate {
+			t.Fatalf("expected %d slabs to migrate, got %d", toMigrate, stats.ToMigrateSlabs)
+		} else if stats.ReadyToMigrateSlabs != ready {
+			t.Fatalf("expected %d ready-to-migrate slabs, got %d", ready, stats.ReadyToMigrateSlabs)
+		} else if stats.DeferredMigrationSlabs != deferred {
+			t.Fatalf("expected %d deferred migration slabs, got %d", deferred, stats.DeferredMigrationSlabs)
+		} else if stats.DegradedSectors != sectors {
+			t.Fatalf("expected %d degraded sectors, got %d", sectors, stats.DegradedSectors)
+		} else if stats.RetryingSlabs != retrying {
+			t.Fatalf("expected %d retrying slabs, got %d", retrying, stats.RetryingSlabs)
+		}
+	}
+
+	assertQueue(0, 0, 0, 0, 0, 0, 0)
+
+	// Four bad sectors are visible as degraded but remain below threshold 5.
+	markLost(4)
+	assertQueue(1, 1, 0, 0, 0, 4, 0)
+
+	// The fifth bad sector makes the slab migration-eligible.
+	markLost(1)
+	assertQueue(1, 0, 1, 1, 0, 5, 0)
+
+	// Failed attempts remain in the migration queue and surface as retries.
+	if err := store.MarkSlabRepaired(slabID, false); err != nil {
+		t.Fatal(err)
+	}
+	assertQueue(1, 0, 1, 0, 1, 5, 1)
+
+	if err := store.MarkSlabRepaired(slabID, false); err != nil {
+		t.Fatal(err)
+	}
+	assertQueue(1, 0, 1, 0, 1, 5, 1)
+	if stats, err := store.SectorStats(5); err != nil {
+		t.Fatal(err)
+	} else if stats.StuckSlabs != 1 {
+		t.Fatalf("expected one stuck slab, got %d", stats.StuckSlabs)
+	}
+
+	// Unrecoverable slabs leave the migration queue and are counted separately.
+	if err := store.MarkSlabUnrecoverable(slabID, "test"); err != nil {
+		t.Fatal(err)
+	}
+	assertQueue(0, 0, 0, 0, 0, 0, 0)
+	if stats, err := store.SectorStats(5); err != nil {
+		t.Fatal(err)
+	} else if stats.UnrecoverableSlabs != 1 {
+		t.Fatalf("expected one unrecoverable slab, got %d", stats.UnrecoverableSlabs)
 	}
 }

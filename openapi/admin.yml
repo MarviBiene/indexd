@@ -4,7 +4,7 @@ info:
   description: >
     The Admin API lets you monitor and manage the Indexd service. It provides access to system status, accounts, contracts, host settings, pricing, and wallet functions. This API is meant for internal use by operators who need to keep the service running smoothly.
 
-  version: 0.5.0
+  version: 0.6.6
 servers:
   - url: http://localhost:9980/api
 tags:
@@ -74,6 +74,10 @@ paths:
                     type: integer
                     format: uint64
                     description: The height up until which the wallet is synced
+                  syncHeight:
+                    type: integer
+                    format: uint64
+                    description: The height of the chain tip the indexer is synced to
                   synced:
                     type: boolean
                     description: Whether we have seen a block from the past three hours.
@@ -85,11 +89,11 @@ paths:
 
             import (
               "context"
-              admin "go.sia.tech/indexd/admin"
+              admin "go.sia.tech/indexd/api/admin"
             )
 
             func main() {
-              c := admin.NewClient("http://localhost:9980", "your-admin-password")
+              c := admin.NewClient("http://localhost:9980/api", "your-admin-password")
               state, err := c.State(context.Background())
               // ...
             }
@@ -153,6 +157,12 @@ paths:
             type: integer
             minimum: 0
             default: 0
+        - name: exceedsquota
+          in: query
+          description: Only return connect keys whose pinned data or number of apps exceeds their quota
+          schema:
+            type: boolean
+            default: false
       responses:
         "200":
           description: A list of app connect keys
@@ -499,6 +509,32 @@ paths:
           description: If specified, only accounts associated with the specified connect key will be returned.
           schema:
             type: string
+        - name: sortby
+          in: query
+          description: >
+            Field to sort by. Can be specified multiple times for multi-level
+            sorting. Ties are broken by creation order. Sorting by lastUsed can
+            reorder accounts between requests, so offset pagination can repeat
+            or skip accounts.
+          required: false
+          schema:
+            type: array
+            items:
+              type: string
+              enum:
+                - lastUsed
+          style: form
+          explode: true
+        - name: desc
+          in: query
+          description: Whether to sort in descending order. Must be provided for each sortby parameter.
+          required: false
+          schema:
+            type: array
+            items:
+              type: boolean
+          style: form
+          explode: true
       operationId: getAccounts
       responses:
         "200":
@@ -517,11 +553,11 @@ paths:
 
             import (
               "context"
-              admin "go.sia.tech/indexd/admin"
+              admin "go.sia.tech/indexd/api/admin"
             )
 
             func main() {
-              c := admin.NewClient("http://localhost:9980", "your-admin-password")
+              c := admin.NewClient("http://localhost:9980/api", "your-admin-password")
               accounts, err := c.Accounts(context.Background())
               // ...
             }
@@ -591,7 +627,7 @@ paths:
       tags:
         - accounts
       summary: Update account fields
-      description: Partially update an account. Currently only supports updating the maximum pinned data limit.
+      description: Partially update an account. Only the fields present in the request body are updated.
       operationId: patchAccount
       parameters:
         - name: accountkey
@@ -608,6 +644,8 @@ paths:
       responses:
         "200":
           description: Account updated successfully
+        "400":
+          description: Friendly name or description is too long
         "404":
           description: Account not found
   /account/{accountkey}/slabs/prune:
@@ -736,12 +774,12 @@ paths:
 
             import (
               "context"
-              admin "go.sia.tech/indexd/admin"
+              admin "go.sia.tech/indexd/api/admin"
               "go.sia.tech/core/types"
             )
 
             func main() {
-              c := admin.NewClient("http://localhost:9980", "your-admin-password")
+              c := admin.NewClient("http://localhost:9980/api", "your-admin-password")
               var id types.FileContractID
               contract, err := c.Contract(context.Background(), id)
               // ...
@@ -888,11 +926,11 @@ paths:
 
             import (
               "context"
-              admin "go.sia.tech/indexd/admin"
+              admin "go.sia.tech/indexd/api/admin"
             )
 
             func main() {
-              c := admin.NewClient("http://localhost:9980", "your-admin-password")
+              c := admin.NewClient("http://localhost:9980/api", "your-admin-password")
               contracts, err := c.Contracts(context.Background())
               // ...
             }
@@ -1009,11 +1047,11 @@ paths:
 
             import (
               "context"
-              admin "go.sia.tech/indexd/admin"
+              admin "go.sia.tech/indexd/api/admin"
             )
 
             func main() {
-              c := admin.NewClient("http://localhost:9980", "your-admin-password")
+              c := admin.NewClient("http://localhost:9980/api", "your-admin-password")
               rate, err := c.ExplorerSiacoinExchangeRate(context.Background(), "usd")
               // ...
             }
@@ -1057,12 +1095,12 @@ paths:
 
             import (
               "context"
-              admin "go.sia.tech/indexd/admin"
+              admin "go.sia.tech/indexd/api/admin"
               "go.sia.tech/core/types"
             )
 
             func main() {
-              c := admin.NewClient("http://localhost:9980", "your-admin-password")
+              c := admin.NewClient("http://localhost:9980/api", "your-admin-password")
               var hostKey types.PublicKey
               host, err := c.Host(context.Background(), hostKey)
               // ...
@@ -1184,11 +1222,11 @@ paths:
 
             import (
               "context"
-              admin "go.sia.tech/indexd/admin"
+              admin "go.sia.tech/indexd/api/admin"
             )
 
             func main() {
-              c := admin.NewClient("http://localhost:9980", "your-admin-password")
+              c := admin.NewClient("http://localhost:9980/api", "your-admin-password")
               hosts, err := c.Hosts(context.Background())
               // ...
             }
@@ -1262,11 +1300,11 @@ paths:
 
             import (
               "context"
-              admin "go.sia.tech/indexd/admin"
+              admin "go.sia.tech/indexd/api/admin"
             )
 
             func main() {
-              c := admin.NewClient("http://localhost:9980", "your-admin-password")
+              c := admin.NewClient("http://localhost:9980/api", "your-admin-password")
               list, err := c.HostsBlocklist(context.Background())
               // ...
             }
@@ -1292,7 +1330,7 @@ paths:
             schema:
               type: object
               properties:
-                hostkeys:
+                hostKeys:
                   type: array
                   items:
                     $ref: "#/components/schemas/PublicKey"
@@ -1312,14 +1350,14 @@ paths:
 
             import (
               "context"
-              admin "go.sia.tech/indexd/admin"
+              admin "go.sia.tech/indexd/api/admin"
               "go.sia.tech/core/types"
             )
 
             func main() {
-              c := admin.NewClient("http://localhost:9980", "your-admin-password")
+              c := admin.NewClient("http://localhost:9980/api", "your-admin-password")
               var a, b types.PublicKey
-              err := c.HostsBlocklistAdd(context.Background(), []types.PublicKey{a, b}, "maintenance")
+              err := c.HostsBlocklistAdd(context.Background(), []types.PublicKey{a, b}, []string{"maintenance"})
               // ...
             }
         - lang: JavaScript
@@ -1332,7 +1370,7 @@ paths:
               password: "your-admin-password"
             })
             await admin.hostsBlocklistUpdate({
-              hostkeys: ["ed25519:host-key-a", "ed25519:host-key-b"],
+              hostKeys: ["ed25519:host-key-a", "ed25519:host-key-b"],
               reasons: ["maintenance"]
             })
   /hosts/blocklist/{hostkey}:
@@ -1358,12 +1396,12 @@ paths:
 
             import (
               "context"
-              admin "go.sia.tech/indexd/admin"
+              admin "go.sia.tech/indexd/api/admin"
               "go.sia.tech/core/types"
             )
 
             func main() {
-              c := admin.NewClient("http://localhost:9980", "your-admin-password")
+              c := admin.NewClient("http://localhost:9980/api", "your-admin-password")
               var k types.PublicKey
               err := c.HostsBlocklistRemove(context.Background(), k)
               // ...
@@ -1395,7 +1433,7 @@ paths:
       responses:
         "204":
           description: Host scanning triggered successfully
-  /hosts/{hostkey}/lostsectors/reset:
+  /host/{hostkey}/lostsectors/reset:
     post:
       tags:
         - hosts
@@ -1412,6 +1450,112 @@ paths:
           description: Lost sectors count reset successfully
         "404":
           description: Host does not exist
+  /object/{objectkey}/accounts:
+    get:
+      tags:
+        - objects
+      summary: Get the accounts that pinned an object
+      description: >
+        Returns personal and space pins for an object with the given key, along with the connect key associated with each account. Space pins identify the space and its owner's account. Each personal or space pin is a separate entry, with personal pins listed first. Blocked objects are included since their data stays pinned.
+      operationId: getObjectAccounts
+      parameters:
+        - name: objectkey
+          in: path
+          required: true
+          schema:
+            $ref: "#/components/schemas/Hash256"
+        - name: limit
+          in: query
+          description: The maximum number of pins to return
+          schema:
+            type: integer
+            minimum: 1
+            maximum: 500
+            default: 100
+        - name: offset
+          in: query
+          description: The number of pins to skip
+          schema:
+            type: integer
+            minimum: 0
+            default: 0
+      responses:
+        "200":
+          description: A list of accounts that pinned the object
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  $ref: "#/components/schemas/ObjectAccount"
+        "404":
+          description: Object not found
+      x-codeSamples:
+        - lang: Go
+          label: Go
+          source: |
+            package main
+
+            import (
+              "context"
+              admin "go.sia.tech/indexd/api/admin"
+              "go.sia.tech/core/types"
+            )
+
+            func main() {
+              c := admin.NewClient("http://localhost:9980/api", "your-admin-password")
+              var k types.Hash256
+              accounts, err := c.ObjectAccounts(context.Background(), k)
+              // ...
+            }
+  /object/{objectkey}/slabs:
+    get:
+      tags:
+        - objects
+      summary: Get the slab slices of an object
+      description: >
+        Returns the slab slices of the object with the given key, including blocked objects. Lost sectors have a zero host key. Requests are logged.
+      operationId: getObjectSlabs
+      parameters:
+        - name: objectkey
+          in: path
+          required: true
+          schema:
+            $ref: "#/components/schemas/Hash256"
+      responses:
+        "200":
+          description: The object's slab slices in order
+          content:
+            application/json:
+              schema:
+                type: object
+                required:
+                  - slabs
+                properties:
+                  slabs:
+                    type: array
+                    items:
+                      $ref: "#/components/schemas/SlabSlice"
+        "404":
+          description: Object not found
+      x-codeSamples:
+        - lang: Go
+          label: Go
+          source: |
+            package main
+
+            import (
+              "context"
+              admin "go.sia.tech/indexd/api/admin"
+              "go.sia.tech/core/types"
+            )
+
+            func main() {
+              c := admin.NewClient("http://localhost:9980/api", "your-admin-password")
+              var k types.Hash256
+              resp, err := c.ObjectSlabs(context.Background(), k)
+              // ...
+            }
   /objects/blocklist:
     get:
       tags:
@@ -1451,11 +1595,11 @@ paths:
 
             import (
               "context"
-              admin "go.sia.tech/indexd/admin"
+              admin "go.sia.tech/indexd/api/admin"
             )
 
             func main() {
-              c := admin.NewClient("http://localhost:9980", "your-admin-password")
+              c := admin.NewClient("http://localhost:9980/api", "your-admin-password")
               blocklist, err := c.ObjectsBlocklist(context.Background())
               // ...
             }
@@ -1498,12 +1642,12 @@ paths:
 
             import (
               "context"
-              admin "go.sia.tech/indexd/admin"
+              admin "go.sia.tech/indexd/api/admin"
               "go.sia.tech/core/types"
             )
 
             func main() {
-              c := admin.NewClient("http://localhost:9980", "your-admin-password")
+              c := admin.NewClient("http://localhost:9980/api", "your-admin-password")
               var k types.Hash256
               entry, err := c.ObjectBlocklistEntry(context.Background(), k)
               // ...
@@ -1525,6 +1669,8 @@ paths:
       description: >
         Blocked objects are hidden from every listing and can not be fetched, pinned or shared, but their data stays pinned so unblocking restores access. An object key is derived from its slabs, so blocking a key covers that content for every account, including content that has not been pinned yet. If the key is already blocked its reason is updated.
 
+        Setting `preserveUntil` places a preservation hold on the object. Until the hold expires, accounts that pinned the object can not delete it, delete it from a space, or delete a space containing it, and pruning a soft-deleted account keeps the object along with the account, its spaces and the slabs it needs. Blocking an already blocked key keeps the later of the existing and new hold. Removing the object from the blocklist is the only way to lift a hold early.
+
       operationId: addObjectToBlocklist
       parameters:
         - name: objectkey
@@ -1542,6 +1688,10 @@ paths:
                 reason:
                   type: string
                   description: Why the object is being blocked
+                preserveUntil:
+                  type: string
+                  format: date-time
+                  description: Places a preservation hold on the object until this time
       responses:
         "200":
           description: Object added to the blocklist successfully
@@ -1553,12 +1703,12 @@ paths:
 
             import (
               "context"
-              admin "go.sia.tech/indexd/admin"
+              admin "go.sia.tech/indexd/api/admin"
               "go.sia.tech/core/types"
             )
 
             func main() {
-              c := admin.NewClient("http://localhost:9980", "your-admin-password")
+              c := admin.NewClient("http://localhost:9980/api", "your-admin-password")
               var k types.Hash256
               err := c.ObjectBlocklistAdd(context.Background(), k, "dmca-1234")
               // ...
@@ -1578,7 +1728,7 @@ paths:
         - objects
       summary: Remove an object from the blocklist
       description: >
-        The object reappears in object listings with a fresh event timestamp so clients that already paged past it pick it up again. Removing a key that is not blocked is a no-op.
+        The object reappears in object listings with a fresh event timestamp so clients that already paged past it pick it up again. Any preservation hold on the object is lifted. Removing a key that is not blocked is a no-op.
 
       operationId: removeObjectFromBlocklist
       parameters:
@@ -1598,12 +1748,12 @@ paths:
 
             import (
               "context"
-              admin "go.sia.tech/indexd/admin"
+              admin "go.sia.tech/indexd/api/admin"
               "go.sia.tech/core/types"
             )
 
             func main() {
-              c := admin.NewClient("http://localhost:9980", "your-admin-password")
+              c := admin.NewClient("http://localhost:9980/api", "your-admin-password")
               var k types.Hash256
               err := c.ObjectBlocklistRemove(context.Background(), k)
               // ...
@@ -1640,11 +1790,11 @@ paths:
 
             import (
               "context"
-              admin "go.sia.tech/indexd/admin"
+              admin "go.sia.tech/indexd/api/admin"
             )
 
             func main() {
-              c := admin.NewClient("http://localhost:9980", "your-admin-password")
+              c := admin.NewClient("http://localhost:9980/api", "your-admin-password")
               s, err := c.SettingsContracts(context.Background())
               // ...
             }
@@ -1680,12 +1830,12 @@ paths:
 
             import (
               "context"
-              admin "go.sia.tech/indexd/admin"
+              admin "go.sia.tech/indexd/api/admin"
               "go.sia.tech/indexd/contracts"
             )
 
             func main() {
-              c := admin.NewClient("http://localhost:9980", "your-admin-password")
+              c := admin.NewClient("http://localhost:9980/api", "your-admin-password")
               var s contracts.MaintenanceSettings
               err := c.SettingsContractsUpdate(context.Background(), s)
               // ...
@@ -1722,11 +1872,11 @@ paths:
 
             import (
               "context"
-              admin "go.sia.tech/indexd/admin"
+              admin "go.sia.tech/indexd/api/admin"
             )
 
             func main() {
-              c := admin.NewClient("http://localhost:9980", "your-admin-password")
+              c := admin.NewClient("http://localhost:9980/api", "your-admin-password")
               s, err := c.SettingsHosts(context.Background())
               // ...
             }
@@ -1762,12 +1912,12 @@ paths:
 
             import (
               "context"
-              admin "go.sia.tech/indexd/admin"
+              admin "go.sia.tech/indexd/api/admin"
               "go.sia.tech/indexd/hosts"
             )
 
             func main() {
-              c := admin.NewClient("http://localhost:9980", "your-admin-password")
+              c := admin.NewClient("http://localhost:9980/api", "your-admin-password")
               var s hosts.UsabilitySettings
               err := c.SettingsHostsUpdate(context.Background(), s)
               // ...
@@ -1803,11 +1953,11 @@ paths:
 
             import (
               "context"
-              admin "go.sia.tech/indexd/admin"
+              admin "go.sia.tech/indexd/api/admin"
             )
 
             func main() {
-              c := admin.NewClient("http://localhost:9980", "your-admin-password")
+              c := admin.NewClient("http://localhost:9980/api", "your-admin-password")
               s, err := c.SettingsPricePinning(context.Background())
               // ...
             }
@@ -1843,12 +1993,12 @@ paths:
 
             import (
               "context"
-              admin "go.sia.tech/indexd/admin"
+              admin "go.sia.tech/indexd/api/admin"
               "go.sia.tech/indexd/pins"
             )
 
             func main() {
-              c := admin.NewClient("http://localhost:9980", "your-admin-password")
+              c := admin.NewClient("http://localhost:9980/api", "your-admin-password")
               var s pins.PinnedSettings
               err := c.SettingsPricePinningUpdate(context.Background(), s)
               // ...
@@ -1886,11 +2036,11 @@ paths:
             package main
 
             import (
-              admin "go.sia.tech/indexd/admin"
+              admin "go.sia.tech/indexd/api/admin"
             )
 
             func main() {
-              c := admin.NewClient("http://localhost:9980", "your-admin-password")
+              c := admin.NewClient("http://localhost:9980/api", "your-admin-password")
               err := c.SyncerConnect("118.92.232.145:9981")
               // ...
             }
@@ -2123,11 +2273,11 @@ paths:
             package main
 
             import (
-              admin "go.sia.tech/indexd/admin"
+              admin "go.sia.tech/indexd/api/admin"
             )
 
             func main() {
-              c := admin.NewClient("http://localhost:9980", "your-admin-password")
+              c := admin.NewClient("http://localhost:9980/api", "your-admin-password")
               fee, err := c.TxpoolRecommendedFee()
               // ...
             }
@@ -2183,11 +2333,11 @@ paths:
 
             import (
               "context"
-              admin "go.sia.tech/indexd/admin"
+              admin "go.sia.tech/indexd/api/admin"
             )
 
             func main() {
-              c := admin.NewClient("http://localhost:9980", "your-admin-password")
+              c := admin.NewClient("http://localhost:9980/api", "your-admin-password")
               w, err := c.Wallet(context.Background())
               // ...
             }
@@ -2241,11 +2391,11 @@ paths:
 
             import (
               "context"
-              admin "go.sia.tech/indexd/admin"
+              admin "go.sia.tech/indexd/api/admin"
             )
 
             func main() {
-              c := admin.NewClient("http://localhost:9980", "your-admin-password")
+              c := admin.NewClient("http://localhost:9980/api", "your-admin-password")
               events, err := c.WalletEvents(context.Background())
               // ...
             }
@@ -2283,11 +2433,11 @@ paths:
 
             import (
               "context"
-              admin "go.sia.tech/indexd/admin"
+              admin "go.sia.tech/indexd/api/admin"
             )
 
             func main() {
-              c := admin.NewClient("http://localhost:9980", "your-admin-password")
+              c := admin.NewClient("http://localhost:9980/api", "your-admin-password")
               pending, err := c.WalletPending(context.Background())
               // ...
             }
@@ -2345,12 +2495,12 @@ paths:
 
             import (
               "context"
-              admin "go.sia.tech/indexd/admin"
+              admin "go.sia.tech/indexd/api/admin"
               "go.sia.tech/core/types"
             )
 
             func main() {
-              c := admin.NewClient("http://localhost:9980", "your-admin-password")
+              c := admin.NewClient("http://localhost:9980/api", "your-admin-password")
               var addr types.Address
               var amount types.Currency
               id, err := c.WalletSendSiacoins(context.Background(), addr, amount, false, false)
@@ -2415,6 +2565,8 @@ components:
       $ref: "./components.yml#/components/schemas/Contract"
     BlockedObject:
       $ref: "./components.yml#/components/schemas/BlockedObject"
+    ObjectAccount:
+      $ref: "./components.yml#/components/schemas/ObjectAccount"
     Host:
       $ref: "./components.yml#/components/schemas/Host"
     HostImportRequest:
@@ -2425,6 +2577,8 @@ components:
       $ref: "./components.yml#/components/schemas/Slab"
     Shard:
       $ref: "./components.yml#/components/schemas/Shard"
+    SlabSlice:
+      $ref: "./components.yml#/components/schemas/SlabSlice"
     MigrationState:
       $ref: "./components.yml#/components/schemas/MigrationState"
     MigrationBatch:
