@@ -51,7 +51,7 @@ jobs:
         with:
           repository: MarviBiene/web
           # Test this backend with its matching UI branch; production builds use main.
-          ref: ${{ (github.event_name == 'pull_request' || github.ref == 'refs/heads/feature/contract-host-health-quarantine-20261106') && 'feature/indexd-host-status-ui-20261106' || 'main' }}
+          ref: ${{ github.event_name == 'pull_request' && github.head_ref == 'feat/indexd-repairs-pushover-20261224' && '7a3fa4d672078ed4d805b25083884fa7fa1531b5' || (github.event_name == 'pull_request' || github.ref == 'refs/heads/feature/contract-host-health-quarantine-20261106') && 'feature/indexd-host-status-ui-20261106' || 'main' }}
           path: web
 
       - name: Setup Node

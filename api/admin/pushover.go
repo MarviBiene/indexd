@@ -25,7 +25,7 @@ import (
 
 type pushSettings struct {
 	Enabled     bool   `json:"enabled"`
-	ThresholdSC uint64 `json:"thresholdSC"`
+	ThresholdSC uint64 `json:"thresholdSc"`
 	Warnings    bool   `json:"warnings"`
 	Token       string `json:"token,omitempty"`
 	User        string `json:"user,omitempty"`
@@ -79,7 +79,7 @@ func (p *pushService) save(c pushSettings, clearKeys bool) error {
 	}
 	defer os.Remove(f.Name())
 	err = json.NewEncoder(f).Encode(c)
-	if err = errors.Join(err, f.Close()); err != nil {
+	if err := errors.Join(err, f.Close()); err != nil {
 		return err
 	}
 	if err := os.Rename(f.Name(), p.path); err != nil {
@@ -256,7 +256,7 @@ func (a *admin) handlePush(jc jape.Context) {
 	case http.MethodGet:
 		c := a.push.snapshot()
 		jc.Encode(map[string]any{
-			"enabled": c.Enabled, "thresholdSC": c.ThresholdSC,
+			"enabled": c.Enabled, "thresholdSc": c.ThresholdSC,
 			"warnings": c.Warnings, "configured": c.Token != "" && c.User != "",
 		})
 	case http.MethodPut:

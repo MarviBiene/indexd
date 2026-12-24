@@ -1784,7 +1784,7 @@ paths:
                   enabled: {type: boolean}
                   configured: {type: boolean}
                   warnings: {type: boolean}
-                  thresholdSC: {type: integer, minimum: 0}
+                  thresholdSc: {type: integer, minimum: 0}
     put:
       operationId: updatePushover
       tags: [settings]
@@ -1798,7 +1798,7 @@ paths:
               properties:
                 enabled: {type: boolean}
                 warnings: {type: boolean}
-                thresholdSC: {type: integer, minimum: 0, maximum: 1000000000000}
+                thresholdSc: {type: integer, minimum: 0, maximum: 1000000000000}
                 token: {type: string, writeOnly: true}
                 user: {type: string, writeOnly: true}
                 clearKeys: {type: boolean}

@@ -44,11 +44,13 @@ func TestPushAdmin(t *testing.T) {
 		return w.Body.String()
 	}
 	request("PUT", "", `{"enabled":true,"token":"`+token+`","user":"`+user+`"}`)
-	request("PUT", "", `{"enabled":true,"thresholdSC":100}`)
+	request("PUT", "", `{"enabled":true,"thresholdSc":100}`)
 	if info, err := os.Stat(p.path); err != nil || info.Mode().Perm() != 0600 {
 		t.Fatal("expected private settings file")
 	}
-	request("GET", "", "")
+	if body := request("GET", "", ""); !strings.Contains(body, "configured") {
+		t.Fatal("missing redacted status")
+	}
 	if sent {
 		t.Fatal("saving settings sent a test message")
 	}
