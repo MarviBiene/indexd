@@ -188,6 +188,16 @@ WHERE c.state IN (0,1) AND c.renewed_to IS NULL
 
 // UpdateContractRevision updates the contract revision in the database.
 func (s *Store) UpdateContractRevision(contract rhp.ContractRevision, usage proto.Usage) error {
+	return s.updateContractRevision(contract, usage, true)
+}
+
+// UpdateSyncedContractRevision records a balance change observed after a
+// resync. The host total is known but the underlying RPCs are not.
+func (s *Store) UpdateSyncedContractRevision(contract rhp.ContractRevision, usage proto.Usage) error {
+	return s.updateContractRevision(contract, usage, false)
+}
+
+func (s *Store) updateContractRevision(contract rhp.ContractRevision, usage proto.Usage, classified bool) error {
 	update := contract.Revision
 	return s.transaction(func(ctx context.Context, tx *txn) error {
 		var existingRevisionNumber uint64
@@ -200,8 +210,27 @@ func (s *Store) UpdateContractRevision(contract rhp.ContractRevision, usage prot
 			return fmt.Errorf("failed to update contract revision, the updated revision number %d is not strictly higher than the existing revision number %d", update.RevisionNumber, existingRevisionNumber)
 		}
 
-		query := `UPDATE contracts SET raw_revision = $1, revision_number = $2, capacity = $3, size = $4, remaining_allowance = $5, used_collateral = $6 WHERE contract_id = $7`
-		res, err := tx.Exec(ctx, query, sqlFileContract(update), update.RevisionNumber, update.Capacity, update.Filesize, sqlCurrency(update.RenterOutput.Value), sqlCurrency(contract.Revision.RiskedCollateral()), sqlHash256(contract.ID))
+		// Only the contract-paid RHP operations reach this path. Reads and
+		// writes paid from prepaid balances must not be counted a second time.
+		var spent contracts.ContractSpending
+		if classified {
+			spent.AppendSector = usage.Storage.Add(usage.Ingress)
+			spent.FreeSector = usage.RPC
+			spent.FundAccount = usage.AccountFunding
+			spent.SectorRoots = usage.Egress
+		}
+		query := `UPDATE contracts SET raw_revision = $1, revision_number = $2,
+			capacity = $3, size = $4, remaining_allowance = $5, used_collateral = $6,
+			append_sector_spending = append_sector_spending + $8,
+			free_sector_spending = free_sector_spending + $9,
+			fund_account_spending = fund_account_spending + $10,
+			sector_roots_spending = sector_roots_spending + $11
+			WHERE contract_id = $7`
+		res, err := tx.Exec(ctx, query, sqlFileContract(update), update.RevisionNumber,
+			update.Capacity, update.Filesize, sqlCurrency(update.RenterOutput.Value),
+			sqlCurrency(update.RiskedCollateral()), sqlHash256(contract.ID),
+			sqlCurrency(spent.AppendSector), sqlCurrency(spent.FreeSector),
+			sqlCurrency(spent.FundAccount), sqlCurrency(spent.SectorRoots))
 		if err != nil {
 			return fmt.Errorf("failed to update contract revision: %w", err)
 		} else if res.RowsAffected() != 1 {

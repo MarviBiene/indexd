@@ -363,7 +363,11 @@ func runRootCmd(ctx context.Context, cfg config.Config, walletKey types.PrivateK
 	}
 	defer adminAPIListener.Close()
 
+	pushOption, stopPush := admin.StartPushover(ctx, cfg.Directory, cm, subscriber, wm, alerter, log.Named("pushover"))
+	defer stopPush()
+
 	adminAPIOpts := []admin.Option{
+		pushOption,
 		admin.WithLogger(log.Named("api.admin")),
 	}
 

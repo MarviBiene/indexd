@@ -1768,6 +1768,56 @@ paths:
               password: "your-admin-password"
             })
             await admin.objectsBlocklistDelete("object-key")
+  /settings/pushover:
+    get:
+      operationId: getPushover
+      tags: [settings]
+      summary: Read notification settings without credentials
+      responses:
+        "200":
+          description: Redacted settings
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  enabled: {type: boolean}
+                  configured: {type: boolean}
+                  warnings: {type: boolean}
+                  thresholdSC: {type: integer, minimum: 0}
+    put:
+      operationId: updatePushover
+      tags: [settings]
+      summary: Save notification settings and retain blank keys
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                enabled: {type: boolean}
+                warnings: {type: boolean}
+                thresholdSC: {type: integer, minimum: 0, maximum: 1000000000000}
+                token: {type: string, writeOnly: true}
+                user: {type: string, writeOnly: true}
+                clearKeys: {type: boolean}
+      responses:
+        "200": {description: Settings saved}
+        "400": {description: Invalid settings or file write failed}
+  /settings/pushover/test:
+    post:
+      operationId: testPushover
+      tags: [settings]
+      summary: Send a test notification using saved credentials
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {type: object}
+      responses:
+        "200": {description: Test accepted}
+        "502": {description: Delivery failed}
   /settings/contracts:
     get:
       tags:

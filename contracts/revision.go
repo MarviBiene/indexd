@@ -153,7 +153,13 @@ func (rm *RevisionManager) syncRevision(ctx context.Context, contractID types.Fi
 	// update latest revision, the host might not be ahead of us
 	if resp.Contract.RevisionNumber > revision.RevisionNumber {
 		contract := rhp.ContractRevision{ID: contractID, Revision: resp.Contract}
-		if err := rm.store.UpdateContractRevision(contract, usage); err != nil {
+		save := rm.store.UpdateContractRevision
+		if store, ok := rm.store.(interface {
+			UpdateSyncedContractRevision(rhp.ContractRevision, proto.Usage) error
+		}); ok {
+			save = store.UpdateSyncedContractRevision
+		}
+		if err := save(contract, usage); err != nil {
 			return types.V2FileContract{}, false, fmt.Errorf("failed to update contract revision: %w", err)
 		}
 	}

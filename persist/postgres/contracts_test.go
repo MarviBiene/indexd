@@ -2866,3 +2866,42 @@ func insertRandomContract(b *testing.B, tx *txn, hostID int64, hostKey types.Pub
 
 	return
 }
+
+func TestContractSpendingPerRevision(t *testing.T) {
+	store := initPostgres(t, zaptest.NewLogger(t))
+	id := store.addTestContract(t, store.addTestHost(t))
+	rev, _, err := store.ContractRevision(id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, usage := range []proto.Usage{
+		{Storage: types.Siacoins(1), Ingress: types.Siacoins(2), RiskedCollateral: types.Siacoins(50)},
+		{Egress: types.Siacoins(4)},
+		{RPC: types.Siacoins(5)},
+		{AccountFunding: types.Siacoins(6)},
+		{AccountFunding: types.Siacoins(7)},
+	} {
+		rev.Revision.RevisionNumber++
+		if err := store.UpdateContractRevision(rev, usage); err != nil {
+			t.Fatal(err)
+		}
+		if err := store.UpdateContractRevision(rev, usage); err == nil {
+			t.Fatal("duplicate revision accepted")
+		}
+	}
+	rev.Revision.RevisionNumber++
+	if err := store.UpdateSyncedContractRevision(rev, proto.Usage{Storage: types.Siacoins(8)}); err != nil {
+		t.Fatal(err)
+	}
+	expected := contracts.ContractSpending{
+		AppendSector: types.Siacoins(3),
+		FreeSector:   types.Siacoins(5),
+		FundAccount:  types.Siacoins(13),
+		SectorRoots:  types.Siacoins(4),
+	}
+	if c, err := store.Contract(id); err != nil {
+		t.Fatal(err)
+	} else if c.Spending != expected {
+		t.Fatalf("got %+v, want %+v", c.Spending, expected)
+	}
+}

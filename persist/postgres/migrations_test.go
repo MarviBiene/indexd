@@ -1248,3 +1248,25 @@ WHERE n.nspname = 'public' AND NOT t.tgisinternal`,
 		}
 	}
 }
+
+func TestUpgradeForkV25(t *testing.T) {
+	ctx := t.Context()
+	store := initV1Database(t, connectionInfoFromEnv(), "", func(pool *pgxpool.Pool) {
+		old := &Store{pool: pool, log: zaptest.NewLogger(t)}
+		if err := old.upgradeDatabase(1, 24); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := pool.Exec(ctx, `
+			ALTER TABLE hosts ADD COLUMN price_quarantine_since TIMESTAMPTZ,
+				ADD COLUMN price_recovery_scans SMALLINT NOT NULL DEFAULT 0;
+			UPDATE global_settings SET db_version = 25`); err != nil {
+			t.Fatal(err)
+		}
+	})
+	defer store.Close()
+	var numeric bool
+	if err := store.pool.QueryRow(ctx, `SELECT pg_typeof(stat_value) = 'numeric'::regtype
+		FROM stats WHERE stat_name = 'contract_tax'`).Scan(&numeric); err != nil || !numeric {
+		t.Fatalf("missing upstream v25 tax migration: numeric=%t, err=%v", numeric, err)
+	}
+}

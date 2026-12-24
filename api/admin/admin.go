@@ -188,6 +188,7 @@ type (
 
 type (
 	admin struct {
+		push  *pushService
 		debug bool
 
 		accounts   Accounts
@@ -339,6 +340,13 @@ func NewAPI(chain ChainManager, accounts Accounts, contracts ContractManager, ho
 
 		// prometheus metrics endpoint
 		"GET /prometheus/metrics": a.handleGETPrometheusMetrics,
+	}
+
+	// optional notifications
+	if a.push != nil {
+		routes["GET /settings/pushover"] = a.handlePush
+		routes["PUT /settings/pushover"] = a.handlePush
+		routes["POST /settings/pushover/test"] = a.handlePush
 	}
 
 	// debug endpoints
