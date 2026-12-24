@@ -176,7 +176,7 @@ func (s *pushState) check(now time.Time, c pushSettings, funds *types.Currency, 
 	var lines []string
 	var high bool
 	low := s.low
-	if funds == nil || c.ThresholdSC == 0 || (funds.Cmp(types.Siacoins(c.ThresholdSC)) < 0) == s.low {
+	if funds == nil || c.ThresholdSC == 0 || (funds.Cmp(types.Siacoins(1).Mul64(c.ThresholdSC)) < 0) == s.low {
 		s.samples = 0
 	} else if s.samples++; s.samples >= 2 {
 		low = !s.low
