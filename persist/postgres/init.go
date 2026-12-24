@@ -66,6 +66,22 @@ func (s *Store) upgradeDatabase(current, target int64) error {
 		start := time.Now()
 		fn := migrations[current-1]
 		err := s.transaction(func(ctx context.Context, tx *txn) error {
+			// Fork v25 used this slot for host quarantine. Apply the upstream
+			// v25 tax backfill before v26 in the same transaction, once only.
+			if current == 25 {
+				var forkSchema bool
+				err := tx.QueryRow(ctx, `SELECT EXISTS (
+					SELECT 1 FROM pg_attribute WHERE attrelid = 'stats'::regclass
+					AND attname = 'stat_value' AND atttypid = 'bigint'::regtype AND NOT attisdropped
+				)`).Scan(&forkSchema)
+				if err != nil {
+					return fmt.Errorf("identify v25 schema: %w", err)
+				} else if forkSchema {
+					if err := migrations[23](ctx, tx, log); err != nil {
+						return fmt.Errorf("backfill v25 contract tax: %w", err)
+					}
+				}
+			}
 			if err := fn(ctx, tx, log); err != nil {
 				return err
 			}

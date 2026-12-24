@@ -67,52 +67,67 @@ func (cm *ContractManager) performAccountFunding(ctx context.Context, log *zap.L
 		return fmt.Errorf("failed to fetch quotas: %w", err)
 	}
 
+	ms, err := cm.store.MaintenanceSettings()
+	if err != nil {
+		return fmt.Errorf("failed to fetch maintenance settings: %w", err)
+	}
+
 	// fund accounts on all hosts
 	var wg sync.WaitGroup
+	sema := make(chan struct{}, 10)
+	defer close(sema)
+
+loop:
 	for _, hk := range hostsToFund {
+		select {
+		case <-ctx.Done():
+			break loop
+		case sema <- struct{}{}:
+		}
+
 		wg.Add(1)
 		go func(ctx context.Context, hostKey types.PublicKey, log *zap.Logger) {
 			ctx, cancel := context.WithTimeout(ctx, fundTimeout)
 			defer func() {
+				<-sema
 				wg.Done()
 				cancel()
 			}()
 
-			// fetch contracts for funding
-			contractIDs, err := cm.store.ContractsForFunding(hostKey, 10)
-			if err != nil {
-				log.Error("failed to fetch contracts for funding", zap.Error(err))
-				return
-			}
-
 			// fund accounts
-			if len(contractIDs) > 0 {
-				err := cm.hosts.WithScannedHost(ctx, hostKey, func(host hosts.Host) error {
-					// fund service accounts
-					err := cm.FundServiceAccounts(ctx, host, contractIDs, log)
-					if err != nil {
-						log.Debug("failed to fund service accounts", zap.Error(err))
-					}
-
-					// fund account pools
-					err = cm.FundPools(ctx, host, contractIDs, quotas, log)
-					if err != nil {
-						log.Debug("failed to fund account pools", zap.Error(err))
-					}
-
-					// fund legacy accounts
-					err = cm.FundAccounts(ctx, host, contractIDs, quotas, log)
-					if err != nil {
-						log.Debug("failed to fund accounts", zap.Error(err))
-					}
-
-					return nil
-				})
+			err := cm.hosts.WithScannedHost(ctx, hostKey, func(host hosts.Host) error {
+				// full contracts need their remaining allowance for pruning
+				contractIDs, err := cm.store.ContractsForFunding(hostKey, maxRenewableContractSize(host.Settings, ms.Period), 10)
 				if err != nil {
-					log.Debug("failed to scan host for funding", zap.Error(err))
+					log.Error("failed to fetch contracts for funding", zap.Error(err))
+					return nil
+				} else if len(contractIDs) == 0 {
+					log.Debug("no contracts for funding")
+					return nil
 				}
-			} else {
-				log.Debug("no contracts for funding")
+
+				// fund service accounts
+				err = cm.FundServiceAccounts(ctx, host, contractIDs, log)
+				if err != nil {
+					log.Debug("failed to fund service accounts", zap.Error(err))
+				}
+
+				// fund account pools
+				err = cm.FundPools(ctx, host, contractIDs, quotas, log)
+				if err != nil {
+					log.Debug("failed to fund account pools", zap.Error(err))
+				}
+
+				// fund legacy accounts
+				err = cm.FundAccounts(ctx, host, contractIDs, quotas, log)
+				if err != nil {
+					log.Debug("failed to fund accounts", zap.Error(err))
+				}
+
+				return nil
+			})
+			if err != nil {
+				log.Debug("failed to scan host for funding", zap.Error(err))
 			}
 
 			// always attach pools, even without contracts
@@ -133,6 +148,20 @@ func (cm *ContractManager) maintenanceLoop(ctx context.Context) {
 	log := cm.log.Named("maintenance")
 	var wg sync.WaitGroup
 	defer wg.Wait()
+
+	// expired contract sectors loop, separate since it can take hours
+	wg.Go(func() {
+		t := time.NewTicker(cm.maintenanceFrequency)
+		defer t.Stop()
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-t.C:
+			}
+			logError(cm.store.PruneContractSectorsMap(ctx, cm.expiredContractSectorsPruneBuffer), log.Named("expiredsectors"))
+		}
+	})
 
 	// account funding loop
 	wg.Go(func() {

@@ -4,7 +4,9 @@ import (
 	"context"
 	"testing"
 
+	proto "go.sia.tech/core/rhp/v4"
 	"go.sia.tech/core/types"
+	"go.sia.tech/indexd/accounts"
 	"go.sia.tech/indexd/contracts"
 	"go.sia.tech/indexd/hosts"
 	"go.uber.org/zap"
@@ -65,6 +67,8 @@ func TestPerformContractRenewals(t *testing.T) {
 			t.Fatalf("expected renewedFrom %v, got %v", renewedFrom, call.params.Contract.ID)
 		} else if call.params.ProofHeight != proofHeight {
 			t.Fatalf("expected proof height %v, got %v", proofHeight, call.params.ProofHeight)
+		} else if call.params.Prices.SigHash() != goodSettings.Prices.SigHash() {
+			t.Fatal("expected renewal to use the scanned host prices")
 		}
 	}
 
@@ -315,8 +319,9 @@ func TestRenewalAllowance(t *testing.T) {
 
 	assertRenewal := func(allowance types.Currency, call renewContractCall) {
 		t.Helper()
-		if call.params.Allowance != allowance {
-			t.Fatalf("expected allowance %v, got %v", allowance, call.params.Allowance)
+		// allowance includes a random payout salt of at most 2^64 H
+		if call.params.Allowance.Cmp(allowance) <= 0 || call.params.Allowance.Cmp(allowance.Add(types.NewCurrency(0, 1))) > 0 {
+			t.Fatalf("expected allowance %v plus salt, got %v", allowance, call.params.Allowance)
 		}
 	}
 
@@ -335,4 +340,82 @@ func TestRenewalAllowance(t *testing.T) {
 	}
 	// allowance is doubled to allow for two account funding cycles before next refresh
 	assertRenewal(allowance.Mul64(2), mock.host(good.PublicKey).renewCalls[0])
+}
+
+func TestRenewalFullContract(t *testing.T) {
+	amMock := newAccountsManagerMock()
+	cmMock := newChainManagerMock()
+
+	const (
+		period      = 4320
+		renewWindow = 10
+	)
+
+	store := newTestStore(t)
+	hmMock := newHostManagerMock(store)
+
+	good := goodHost(1)
+	store.addTestHost(t, good)
+	// price egress so the fund target exceeds the minimum allowance
+	good.Settings = goodSettings
+	good.Settings.Prices.EgressPrice = types.Siacoins(1).Div64(1e9)
+	hmMock.settings[good.PublicKey] = good.Settings
+	maxSize := contracts.MaxRenewableContractSize(good.Settings, period)
+	if maxSize >= contracts.MaxContractSize {
+		t.Fatal("expected collateral to limit the cutoff")
+	}
+	amMock.poolInfos = []accounts.QuotaFundInfo{{QuotaName: "default", FundTargetBytes: 1 << 30, Active: 100}}
+
+	// one contract a sector below the cutoff and one at the cutoff, both in the renew window
+	blockHeight := cmMock.TipState().Index.Height
+	regular := store.addTestContract(t, good.PublicKey, true, types.FileContractID{1})
+	full := store.addTestContract(t, good.PublicKey, true, types.FileContractID{2})
+	// only the revision has the right size, the contract's size is stale
+	store.setRevisionFilesize(t, regular, maxSize-proto.SectorSize)
+	store.setContractSize(t, regular, maxSize)
+	store.setRevisionFilesize(t, full, maxSize)
+	store.setContractSize(t, full, maxSize-proto.SectorSize)
+	for _, fcid := range []types.FileContractID{regular, full} {
+		store.setContractProofHeight(t, fcid, blockHeight+renewWindow)
+		store.setContractExpirationHeight(t, fcid, 9999)
+	}
+
+	mock := newClientMock()
+	rev := contracts.NewRevisionManager(mock, cmMock, store, 1, zaptest.NewLogger(t))
+	cm := contracts.NewTestContractManager(types.PublicKey{1}, amMock, nil, cmMock, store, mock, nil, rev, contracts.NewContractLocker(), hmMock, &syncerMock{}, &walletMock{})
+
+	if err := cm.PerformContractRenewals(context.Background(), period, renewWindow, zap.NewNop()); err != nil {
+		t.Fatal(err)
+	}
+	calls := mock.host(good.PublicKey).renewCalls
+	if len(calls) != 2 {
+		t.Fatalf("expected 2 renewals, got %d", len(calls))
+	}
+
+	fundTarget, err := cm.ContractFundTarget(context.Background(), good, contracts.MinAllowance)
+	if err != nil {
+		t.Fatal(err)
+	} else if fundTarget.Cmp(contracts.MinAllowance) <= 0 {
+		t.Fatal("expected fund target above the minimum allowance")
+	}
+	for _, call := range calls {
+		switch call.params.Contract.ID {
+		case regular:
+			if call.params.Allowance.Cmp(fundTarget.Mul64(2)) < 0 {
+				t.Fatalf("expected allowance of at least %v, got %v", fundTarget.Mul64(2), call.params.Allowance)
+			} else if call.params.Collateral.IsZero() {
+				t.Fatal("expected collateral for regular contract")
+			}
+		case full:
+			// allowance includes a random payout salt of at most 2^64 H
+			expected := contracts.MinAllowance.Mul64(2)
+			if call.params.Allowance.Cmp(expected) <= 0 || call.params.Allowance.Cmp(expected.Add(types.NewCurrency(0, 1))) > 0 {
+				t.Fatalf("expected allowance %v plus salt, got %v", expected, call.params.Allowance)
+			} else if !call.params.Collateral.IsZero() {
+				t.Fatalf("expected no collateral, got %v", call.params.Collateral)
+			}
+		default:
+			t.Fatalf("unexpected renewal of %v", call.params.Contract.ID)
+		}
+	}
 }

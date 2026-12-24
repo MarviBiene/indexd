@@ -24,6 +24,7 @@ import (
 	"go.sia.tech/indexd/slabs"
 	"go.uber.org/zap"
 	"go.uber.org/zap/zapcore"
+	"gopkg.in/natefinch/lumberjack.v2"
 	"lukechampine.com/flagg"
 	"lukechampine.com/upnp"
 )
@@ -49,6 +50,9 @@ var cfg = config.Config{
 	Consensus: config.Consensus{
 		Network:        "mainnet",
 		IndexBatchSize: 1000,
+		// keep a week of blocks by default. Explicitly setting this to 0 in
+		// the config file disables pruning.
+		PruneTarget: 7 * 144,
 	},
 	Explorer: config.Explorer{
 		Enabled: true,
@@ -67,6 +71,10 @@ var cfg = config.Config{
 			Level:   zap.NewAtomicLevelAt(zapcore.InfoLevel), // the zero-value is Info, but better to be explicit
 			Enabled: true,
 			Format:  "json",
+
+			MaxSize:    100,
+			MaxBackups: 10,
+			Compress:   true,
 		},
 		StdOut: config.StdOutLog{
 			Level:      zap.NewAtomicLevelAt(zapcore.InfoLevel), // the zero-value is Info, but better to be explicit
@@ -116,6 +124,16 @@ func humanEncoder(showColors bool) zapcore.Encoder {
 	return zapcore.NewConsoleEncoder(cfg)
 }
 
+// checkDirWritable returns an error if files cannot be created in dir.
+func checkDirWritable(dir string) error {
+	f, err := os.CreateTemp(dir, ".indexd-write-check-*")
+	if err != nil {
+		return err
+	}
+	f.Close()
+	return os.Remove(f.Name())
+}
+
 // buildLogger constructs the zap logger from the config's stdout and file log
 // settings and redirects the standard library logger to it. It returns the
 // logger and a cleanup function that flushes and closes the log outputs.
@@ -154,6 +172,23 @@ func buildLogger(cfg config.Config) (*zap.Logger, func(), error) {
 		fileWriter, closeFn, err := zap.Open(cfg.Log.File.Path)
 		if err != nil {
 			return nil, nil, fmt.Errorf("failed to open log file: %w", err)
+		}
+		if cfg.Log.File.MaxSize > 0 {
+			if err := checkDirWritable(filepath.Dir(cfg.Log.File.Path)); err != nil {
+				closeFn()
+				return nil, nil, fmt.Errorf("log directory must be writable for log rotation (set log.file.maxSize to 0 to disable): %w", err)
+			}
+			// opening with zap first fails fast on a bad path and avoids
+			// lumberjack's 0600 default mode
+			closeFn()
+			lj := &lumberjack.Logger{
+				Filename:   cfg.Log.File.Path,
+				MaxSize:    cfg.Log.File.MaxSize,
+				MaxBackups: cfg.Log.File.MaxBackups,
+				MaxAge:     cfg.Log.File.MaxAge,
+				Compress:   cfg.Log.File.Compress,
+			}
+			fileWriter, closeFn = zapcore.AddSync(lj), func() { lj.Close() }
 		}
 		cleanup = closeFn
 

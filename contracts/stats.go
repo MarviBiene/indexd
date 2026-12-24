@@ -15,6 +15,9 @@ type Stats struct {
 	PermanentBanCapacity  uint64 `json:"permanentBanCapacity"`
 	Renewing              uint64 `json:"renewing"`
 
+	PendingPruneBackfills uint64 `json:"pendingPruneBackfills"`
+
+	ContractTax        types.Currency `json:"contractTax"`
 	LockedAllowance    types.Currency `json:"lockedAllowance"`
 	RemainingAllowance types.Currency `json:"remainingAllowance"`
 	TotalCapacity      uint64         `json:"totalCapacity"`

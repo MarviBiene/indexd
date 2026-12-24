@@ -9,17 +9,20 @@ import (
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgtype"
+	"go.sia.tech/core/types"
 	"go.sia.tech/indexd/accounts"
 	"go.sia.tech/indexd/hosts"
 	"go.sia.tech/indexd/slabs"
 )
 
 const (
+	statContractTax        = "contract_tax"
 	statSlabs              = "num_slabs"
 	statMigratedSectors    = "num_migrated_sectors"
 	statPinnedSectors      = "num_pinned_sectors"
 	statUnpinnableSectors  = "num_unpinnable_sectors"
 	statUnpinnedSectors    = "num_unpinned_sectors"
+	statTrashedSectors     = "num_trashed_sectors"
 	statSectorsChecked     = "num_sectors_checked"
 	statSectorsLost        = "num_sectors_lost"
 	statSectorsCheckFailed = "num_sectors_check_failed"
@@ -45,6 +48,25 @@ func incrementStat(ctx context.Context, tx *txn, name string, delta int64) error
 		return nil
 	}
 	_, err := tx.Exec(ctx, "INSERT INTO stats_deltas (stat_name, stat_delta) VALUES ($1, $2)", name, delta)
+	return err
+}
+
+// incrementContractTax adds delta to the accumulated file contract tax.
+func incrementContractTax(ctx context.Context, tx *txn, delta types.Currency) error {
+	if delta.IsZero() {
+		return nil
+	}
+	_, err := tx.Exec(ctx, "INSERT INTO stats_deltas (stat_name, stat_delta) VALUES ($1, $2)", statContractTax, sqlCurrency(delta))
+	return err
+}
+
+// decrementContractTax subtracts delta from the accumulated file contract tax.
+// Currency is unsigned, so the delta is negated by the database.
+func decrementContractTax(ctx context.Context, tx *txn, delta types.Currency) error {
+	if delta.IsZero() {
+		return nil
+	}
+	_, err := tx.Exec(ctx, "INSERT INTO stats_deltas (stat_name, stat_delta) VALUES ($1, -$2::NUMERIC)", statContractTax, sqlCurrency(delta))
 	return err
 }
 
@@ -122,11 +144,11 @@ func incrementHostsUnpinnedSectors(ctx context.Context, tx *txn, deltas []unpinn
 func initStats(ctx context.Context, tx *txn) error {
 	_, err := tx.Exec(ctx, `INSERT INTO stats (stat_name) SELECT unnest($1::text[]) ON CONFLICT (stat_name) DO NOTHING`,
 		[]string{
-			statSlabs, statMigratedSectors, statPinnedSectors, statUnpinnableSectors, statUnpinnedSectors,
+			statSlabs, statMigratedSectors, statPinnedSectors, statUnpinnableSectors, statUnpinnedSectors, statTrashedSectors,
 			statSectorsChecked, statSectorsLost, statSectorsCheckFailed,
 			statAccountsRegistered,
 			statScans, statScansFailed,
-			statUnrecoverableSlabs, statStuckSlabs,
+			statUnrecoverableSlabs, statStuckSlabs, statContractTax,
 		})
 	return err
 }
@@ -177,7 +199,9 @@ func (s *Store) FlushStatsDelta(limit int) (more bool, err error) {
 func (s *Store) ObjectStats() (slabs.ObjectStats, error) {
 	var stats slabs.ObjectStats
 	err := s.transaction(func(ctx context.Context, tx *txn) error {
-		return tx.QueryRow(ctx, `SELECT COUNT(*) FROM object_events WHERE updated_at IS NULL`).Scan(&stats.UnpublishedEvents)
+		return tx.QueryRow(ctx, `SELECT
+	(SELECT COUNT(*) FROM object_events WHERE updated_at IS NULL) +
+	(SELECT COUNT(*) FROM space_object_events WHERE updated_at IS NULL)`).Scan(&stats.UnpublishedEvents)
 	})
 	return stats, err
 }
@@ -198,8 +222,8 @@ func (s *Store) SectorStats(repairThreshold ...int) (slabs.SectorsStats, error) 
 	stats.RepairThreshold = threshold
 
 	err := s.transaction(func(ctx context.Context, tx *txn) error {
-		if err := tx.QueryRow(ctx, sqlStatSelect(statSlabs, statMigratedSectors, statPinnedSectors, statUnpinnableSectors, statUnpinnedSectors, statSectorsLost, statSectorsChecked, statSectorsCheckFailed, statUnrecoverableSlabs, statStuckSlabs)).
-			Scan(&stats.Slabs, &stats.Migrated, &stats.Pinned, &stats.Unpinnable, &stats.Unpinned, &stats.Lost, &stats.Checked, &stats.CheckFailed,
+		if err := tx.QueryRow(ctx, sqlStatSelect(statSlabs, statMigratedSectors, statPinnedSectors, statUnpinnableSectors, statUnpinnedSectors, statTrashedSectors, statSectorsLost, statSectorsChecked, statSectorsCheckFailed, statUnrecoverableSlabs, statStuckSlabs)).
+			Scan(&stats.Slabs, &stats.Migrated, &stats.Pinned, &stats.Unpinnable, &stats.Unpinned, &stats.Trashed, &stats.Lost, &stats.Checked, &stats.CheckFailed,
 				&stats.UnrecoverableSlabs, &stats.StuckSlabs); err != nil {
 			return err
 		}
@@ -234,7 +258,7 @@ WITH bad_sectors AS (
 		(SELECT COUNT(*)::BIGINT FROM slab_sectors ss WHERE ss.slab_id = d.slab_id) AS total_sectors
 	FROM degraded d
 	INNER JOIN slabs s ON s.id = d.slab_id
-	WHERE NOT s.unrecoverable
+	WHERE s.unrecoverable_reason IS NULL
 ), worst_degraded AS (
 	SELECT
 		r.*,
@@ -260,7 +284,7 @@ WITH bad_sectors AS (
 		(COUNT(ss.sector_id) - s.min_shards)::BIGINT AS recovery_margin
 	FROM slabs s
 	INNER JOIN slab_sectors ss ON ss.slab_id = s.id
-	WHERE NOT s.unrecoverable
+	WHERE s.unrecoverable_reason IS NULL
 		AND NOT EXISTS (SELECT 1 FROM worst_degraded)
 	GROUP BY s.id, s.digest, s.min_shards, s.consecutive_failed_repairs, s.next_repair_attempt
 	ORDER BY s.id ASC
@@ -280,7 +304,7 @@ SELECT
 		SELECT COUNT(DISTINCT dr.sector_id)
 		FROM degraded_refs dr
 		INNER JOIN slabs s ON s.id = dr.slab_id
-		WHERE NOT s.unrecoverable
+		WHERE s.unrecoverable_reason IS NULL
 	), 0),
 	COUNT(*) FILTER (WHERE degraded_sectors >= $1 AND consecutive_failed_repairs > 0),
 	COALESCE((SELECT 100.0 * good_sectors::DOUBLE PRECISION / total_sectors FROM worst), 100.0),
@@ -359,12 +383,18 @@ func (s *Store) AccountStats() (accounts.AccountStats, error) {
 		}
 
 		err = tx.QueryRow(ctx,
-			`SELECT COUNT(*) FILTER (WHERE last_used >= $1), COALESCE(SUM(pinned_data), 0), COALESCE(SUM(pinned_size), 0) FROM accounts WHERE deleted_at IS NULL;`,
-			time.Now().Add(-accounts.AccountActivityThreshold),
-		).Scan(&stats.Active, &stats.PinnedData, &stats.PinnedSize)
+			`SELECT
+				COUNT(*) FILTER (WHERE a.last_used >= $1),
+				COALESCE(SUM(a.pinned_data), 0),
+				COALESCE(SUM(a.pinned_size), 0),
+				COUNT(*) FILTER (WHERE a.last_used >= $1 AND NOT `+sqlAccountReady("$2")+`)
+			FROM accounts a WHERE a.deleted_at IS NULL;`,
+			time.Now().Add(-accounts.AccountActivityThreshold), accounts.ReadyHostThreshold,
+		).Scan(&stats.Active, &stats.PinnedData, &stats.PinnedSize, &stats.PendingFunding)
 		if err != nil {
 			return fmt.Errorf("failed to get account stats: %w", err)
 		}
+		stats.Ready = stats.Active - stats.PendingFunding
 		return nil
 	})
 	return stats, err

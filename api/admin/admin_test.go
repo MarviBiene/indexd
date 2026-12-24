@@ -28,6 +28,7 @@ import (
 	"go.sia.tech/indexd/hosts"
 	"go.sia.tech/indexd/pins"
 	"go.sia.tech/indexd/slabs"
+	"go.sia.tech/indexd/spaces"
 	"go.sia.tech/indexd/testutils"
 	"go.uber.org/zap"
 	"go.uber.org/zap/zapcore"
@@ -156,6 +157,14 @@ func TestAppConnectKeys(t *testing.T) {
 		t.Fatal(err)
 	} else if !reflect.DeepEqual(keys[0], key) {
 		t.Fatal("unexpected key", keys[0], key)
+	}
+
+	// no key exceeds its quota
+	keys, err = adminClient.AppConnectKeys(context.Background(), 0, 10, api.WithExceedsQuota())
+	if err != nil {
+		t.Fatal(err)
+	} else if len(keys) != 0 {
+		t.Fatalf("expected no keys exceeding their quota, got %d", len(keys))
 	}
 }
 
@@ -582,6 +591,119 @@ func TestUpdateAccountMaxPinnedData(t *testing.T) {
 	if err == nil || !strings.Contains(err.Error(), accounts.ErrNotFound.Error()) {
 		t.Fatalf("expected ErrNotFound, got %v", err)
 	}
+}
+
+func TestUpdateAccountFriendlyFields(t *testing.T) {
+	c := testutils.NewConsensusNode(t, zap.NewNop())
+	indexer := testutils.NewIndexer(t, c, zap.NewNop())
+	adminClient := indexer.Admin
+
+	appKey := types.GeneratePrivateKey().PublicKey()
+	indexer.Store().AddTestAccount(t, appKey)
+
+	assertFriendly := func(name, description string) {
+		t.Helper()
+		acc, err := adminClient.Account(t.Context(), appKey)
+		if err != nil {
+			t.Fatal(err)
+		} else if acc.FriendlyName != name {
+			t.Fatalf("expected friendly name %q, got %q", name, acc.FriendlyName)
+		} else if acc.FriendlyDescription != description {
+			t.Fatalf("expected friendly description %q, got %q", description, acc.FriendlyDescription)
+		}
+
+		accs, err := adminClient.Accounts(t.Context())
+		if err != nil {
+			t.Fatal(err)
+		} else if len(accs) != 1 {
+			t.Fatalf("expected 1 account, got %d", len(accs))
+		} else if accs[0].FriendlyName != name || accs[0].FriendlyDescription != description {
+			t.Fatalf("expected friendly name %q and description %q, got %q and %q", name, description, accs[0].FriendlyName, accs[0].FriendlyDescription)
+		}
+	}
+
+	assertErr := func(got, expected error) {
+		t.Helper()
+		if got == nil || !strings.Contains(got.Error(), expected.Error()) {
+			t.Fatalf("expected error %v, got %v", expected, got)
+		}
+	}
+
+	update := func(req accounts.UpdateAccountRequest) error {
+		return adminClient.UpdateAccount(t.Context(), appKey, req)
+	}
+
+	assertFriendly("", "")
+
+	// set both fields
+	if err := update(accounts.UpdateAccountRequest{FriendlyName: new("laptop"), FriendlyDescription: new("work laptop")}); err != nil {
+		t.Fatal(err)
+	}
+	assertFriendly("laptop", "work laptop")
+
+	// values at the limit are accepted
+	maxName := strings.Repeat("n", accounts.MaxFriendlyNameSize)
+	maxDescription := strings.Repeat("d", accounts.MaxFriendlyDescriptionSize)
+	if err := update(accounts.UpdateAccountRequest{FriendlyName: new(maxName), FriendlyDescription: new(maxDescription)}); err != nil {
+		t.Fatal(err)
+	}
+	assertFriendly(maxName, maxDescription)
+
+	// values over the limit are rejected and nothing is changed
+	assertErr(update(accounts.UpdateAccountRequest{FriendlyName: new(maxName + "n")}), accounts.ErrInvalidRequest)
+	assertErr(update(accounts.UpdateAccountRequest{FriendlyName: new("foo"), FriendlyDescription: new(maxDescription + "d")}), accounts.ErrInvalidRequest)
+	assertFriendly(maxName, maxDescription)
+
+	// empty strings clear the fields
+	if err := update(accounts.UpdateAccountRequest{FriendlyName: new(""), FriendlyDescription: new("")}); err != nil {
+		t.Fatal(err)
+	}
+	assertFriendly("", "")
+}
+
+func TestAccountsSortAPI(t *testing.T) {
+	c := testutils.NewConsensusNode(t, zap.NewNop())
+	indexer := testutils.NewIndexer(t, c, zap.NewNop())
+	adminClient := indexer.Admin
+
+	// last_used increases with creation order
+	var pks []types.PublicKey
+	for range 3 {
+		pk := types.GeneratePrivateKey().PublicKey()
+		indexer.Store().AddTestAccount(t, pk)
+		pks = append(pks, pk)
+	}
+
+	assertOrder := func(expected []types.PublicKey, opts ...api.URLQueryParameterOption) {
+		t.Helper()
+		accs, err := adminClient.Accounts(t.Context(), opts...)
+		if err != nil {
+			t.Fatal(err)
+		}
+		got := make([]types.PublicKey, 0, len(accs))
+		for _, acc := range accs {
+			got = append(got, types.PublicKey(acc.AccountKey))
+		}
+		if !slices.Equal(got, expected) {
+			t.Fatalf("expected %v, got %v", expected, got)
+		}
+	}
+
+	assertErr := func(got, expected error) {
+		t.Helper()
+		if got == nil || !strings.Contains(got.Error(), expected.Error()) {
+			t.Fatalf("expected error %v, got %v", expected, got)
+		}
+	}
+
+	assertOrder(pks, admin.WithAccountSort("lastUsed", false))
+	assertOrder([]types.PublicKey{pks[2], pks[1], pks[0]}, admin.WithAccountSort("lastUsed", true))
+
+	_, err := adminClient.Accounts(t.Context(), func(q url.Values) { q.Add("sortby", "lastUsed") })
+	assertErr(err, api.ErrMissingSortPair)
+
+	_, err = adminClient.Accounts(t.Context(), admin.WithAccountSort("foo", false))
+	assertErr(err, accounts.ErrInvalidSortField)
 }
 
 func TestAlertsAPI(t *testing.T) {
@@ -1908,6 +2030,25 @@ func TestDeleteSlab(t *testing.T) {
 	sharedObj2 := pinObject(acc2, []slabs.SlabSlice{sharedSlab.Slice(0, 100)})
 	unrelatedObj := pinObject(acc1, []slabs.SlabSlice{slab2.Slice(0, 100)})
 
+	spaceKey := types.GeneratePrivateKey()
+	spaceReq := spaces.AddSpaceRequest{Key: spaceKey.PublicKey(), EncryptedKey: frand.Bytes(72)}
+	spaceReq.Sign(spaceKey, acc1)
+	if err := store.AddSpace(acc1, spaceReq); err != nil {
+		t.Fatal(err)
+	}
+	spaceOnlyObj := sharedObj1
+	spaceOnlyObj.Slabs = []slabs.SlabSlice{sharedSlab.Slice(100, 100)}
+	for _, obj := range []slabs.SealedObject{sharedObj1, spaceOnlyObj, unrelatedObj} {
+		if err := store.PinSpaceObject(acc1, spaceKey.PublicKey(), obj.PinRequest()); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if objectAccounts, err := adminClient.ObjectAccounts(t.Context(), spaceOnlyObj.ID()); err != nil {
+		t.Fatal(err)
+	} else if len(objectAccounts) != 1 || objectAccounts[0].AccountKey != acc1 || objectAccounts[0].SpaceKey != spaceKey.PublicKey() {
+		t.Fatalf("unexpected space object accounts: %+v", objectAccounts)
+	}
+
 	// delete the shared slab's objects via debug endpoint
 	if err := adminClient.DeleteSlab(t.Context(), sharedSlab.Digest()); err != nil {
 		t.Fatal(err)
@@ -1920,10 +2061,64 @@ func TestDeleteSlab(t *testing.T) {
 	if _, err := store.Object(acc2, sharedObj2.ID()); !errors.Is(err, slabs.ErrObjectNotFound) {
 		t.Fatalf("expected ErrObjectNotFound, got %v", err)
 	}
+	for _, obj := range []slabs.SealedObject{sharedObj1, spaceOnlyObj} {
+		if _, err := store.SpaceObject(acc1, spaceKey.PublicKey(), obj.ID()); !errors.Is(err, slabs.ErrObjectNotFound) {
+			t.Fatalf("expected space object to be deleted, got %v", err)
+		}
+	}
 
 	// verify the unrelated object on acc1 still exists
 	if _, err := store.Object(acc1, unrelatedObj.ID()); err != nil {
 		t.Fatalf("expected unrelated object to still exist: %v", err)
+	}
+	if _, err := store.SpaceObject(acc1, spaceKey.PublicKey(), unrelatedObj.ID()); err != nil {
+		t.Fatalf("expected unrelated space object to still exist: %v", err)
+	}
+}
+
+func TestDeleteSlabDeletedSpaceOwner(t *testing.T) {
+	cluster := testutils.NewCluster(t, testutils.WithHosts(1))
+	store := cluster.Indexer.Store()
+	cluster.WaitForContracts(t)
+	owner, other := proto.Account(types.GeneratePrivateKey().PublicKey()), proto.Account(types.GeneratePrivateKey().PublicKey())
+	store.AddTestAccount(t, types.PublicKey(owner))
+	store.AddTestAccount(t, types.PublicKey(other))
+	params := slabs.SlabPinParams{
+		EncryptionKey: frand.Entropy256(),
+		MinShards:     1,
+		Sectors:       []slabs.PinnedSector{{Root: frand.Entropy256(), HostKey: cluster.Hosts[0].PublicKey()}},
+	}
+	for _, account := range []proto.Account{owner, other} {
+		if _, err := store.PinSlabs(account, time.Time{}, params); err != nil {
+			t.Fatal(err)
+		}
+	}
+	spaceKey := types.GeneratePrivateKey()
+	req := spaces.AddSpaceRequest{Key: spaceKey.PublicKey(), EncryptedKey: frand.Bytes(72)}
+	req.Sign(spaceKey, owner)
+	if err := store.AddSpace(owner, req); err != nil {
+		t.Fatal(err)
+	}
+	obj := slabs.SealedObject{
+		EncryptedDataKey:  frand.Bytes(72),
+		Slabs:             []slabs.SlabSlice{params.Slice(0, 100)},
+		DataSignature:     types.Signature(frand.Bytes(64)),
+		MetadataSignature: types.Signature(frand.Bytes(64)),
+	}
+	if err := store.PinSpaceObject(owner, spaceKey.PublicKey(), obj.PinRequest()); err != nil {
+		t.Fatal(err)
+	} else if err := store.PinObject(other, obj.PinRequest()); err != nil {
+		t.Fatal(err)
+	} else if err := store.DeleteAccount(owner); err != nil {
+		t.Fatal(err)
+	} else if err := store.DeleteSpaceObject(owner, spaceKey.PublicKey(), obj.ID()); !errors.Is(err, accounts.ErrNotFound) {
+		t.Fatalf("expected member deletion to reject deleted owner, got %v", err)
+	} else if err := cluster.Indexer.Admin.DeleteSlab(t.Context(), params.Digest()); err != nil {
+		t.Fatal(err)
+	} else if objects, err := store.ObjectsForSlab(params.Digest()); err != nil || len(objects) != 0 {
+		t.Fatalf("expected all slab objects to be deleted, got %+v, %v", objects, err)
+	} else if _, err := store.ObjectAccounts(obj.ID(), 0, 10); !errors.Is(err, slabs.ErrObjectNotFound) {
+		t.Fatalf("expected object pins to be deleted, got %v", err)
 	}
 }
 

@@ -168,6 +168,7 @@ func TestMigrateSector(t *testing.T) {
 			if err := store.RecordSlabMigrated(slabID); err != nil {
 				t.Fatal(err)
 			}
+			store.drainSlabEvents(t)
 		}
 
 		afterUploadedAt := store.sectorUploadedAt(t, root)
@@ -238,6 +239,29 @@ func TestRecordSlabMigrated(t *testing.T) {
 		t.Fatal(err)
 	}
 
+	spaceKey, otherSpaceKey := store.addTestSpace(t, account).PublicKey(), store.addTestSpace(t, account).PublicKey()
+	for _, key := range []types.PublicKey{spaceKey, otherSpaceKey} {
+		if err := store.PinSpaceObject(account, key, so.PinRequest()); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := store.DeleteSpaceObject(account, otherSpaceKey, so.ID()); err != nil {
+		t.Fatal(err)
+	}
+	unrelatedSlab := slabs.SlabPinParams{
+		EncryptionKey: frand.Entropy256(),
+		MinShards:     1,
+		Sectors:       []slabs.PinnedSector{{Root: frand.Entropy256(), HostKey: hk}},
+	}
+	if _, err := store.PinSlabs(account, time.Time{}, unrelatedSlab); err != nil {
+		t.Fatal(err)
+	}
+	unrelated := so
+	unrelated.Slabs = []slabs.SlabSlice{unrelatedSlab.Slice(0, 100)}
+	if err := store.PinSpaceObject(account, spaceKey, unrelated.PinRequest()); err != nil {
+		t.Fatal(err)
+	}
+
 	// assert object events count
 	var count int
 	err = store.pool.QueryRow(t.Context(), `SELECT COUNT(*) FROM object_events`).Scan(&count)
@@ -249,6 +273,16 @@ func TestRecordSlabMigrated(t *testing.T) {
 
 	// publish the event, then set its position in the past
 	store.publishEvents(t)
+	events, err := store.ListSpaceObjects(account, spaceKey, slabs.Cursor{}, 10)
+	if err != nil || len(events) != 2 {
+		t.Fatalf("unexpected space events: %+v, %v", events, err)
+	}
+	cursor := slabs.Cursor{After: events[1].UpdatedAt, Key: events[1].Key}
+	events, err = store.ListSpaceObjects(account, otherSpaceKey, slabs.Cursor{}, 10)
+	if err != nil || len(events) != 1 || !events[0].Deleted {
+		t.Fatalf("unexpected tombstone: %+v, %v", events, err)
+	}
+	otherCursor := slabs.Cursor{After: events[0].UpdatedAt, Key: events[0].Key}
 	ts := time.Now().Add(-time.Hour).Round(time.Second)
 	if _, err := store.pool.Exec(t.Context(), `UPDATE object_events SET updated_at = $1`, ts); err != nil {
 		t.Fatal(err)
@@ -258,7 +292,14 @@ func TestRecordSlabMigrated(t *testing.T) {
 	if err := store.RecordSlabMigrated(slabIDs[0]); err != nil {
 		t.Fatal(err)
 	}
+	store.drainSlabEvents(t)
 	store.publishEvents(t)
+	if events, err := store.ListSpaceObjects(account, spaceKey, cursor, 10); err != nil || len(events) != 1 || events[0].Key != so.ID() || events[0].Deleted || events[0].Object == nil {
+		t.Fatalf("unexpected migrated space events: %+v, %v", events, err)
+	}
+	if events, err := store.ListSpaceObjects(account, otherSpaceKey, otherCursor, 10); err != nil || len(events) != 0 {
+		t.Fatalf("unrelated tombstone republished: %+v, %v", events, err)
+	}
 
 	// assert count has not changed
 	err = store.pool.QueryRow(t.Context(), `SELECT COUNT(*) FROM object_events`).Scan(&count)
@@ -277,7 +318,7 @@ func TestRecordSlabMigrated(t *testing.T) {
 		t.Fatalf("expected updated_at to be updated, got %v", updatedAt)
 	}
 
-	// unknown slab is a no-op
+	// an unknown slab is accepted
 	if err := store.RecordSlabMigrated(slabs.SlabID(frand.Entropy256())); err != nil {
 		t.Fatal(err)
 	}
@@ -1451,6 +1492,11 @@ func TestPinSlabsRebindLostSector(t *testing.T) {
 	}
 	assertStats(0, 1, 1)
 
+	// give the detached sector a failure history
+	if _, err := store.pool.Exec(t.Context(), `UPDATE sectors SET consecutive_failed_checks = 5 WHERE sector_root = $1`, sqlHash256(root)); err != nil {
+		t.Fatal(err)
+	}
+
 	slab2 := slabs.SlabPinParams{
 		EncryptionKey: slabs.EncryptionKey{2},
 		MinShards:     1,
@@ -1461,6 +1507,13 @@ func TestPinSlabsRebindLostSector(t *testing.T) {
 		t.Fatal(err)
 	}
 	assertStats(1, 0, 1)
+
+	var consecutiveFailedChecks int
+	if err := store.pool.QueryRow(t.Context(), `SELECT consecutive_failed_checks FROM sectors WHERE sector_root = $1`, sqlHash256(root)).Scan(&consecutiveFailedChecks); err != nil {
+		t.Fatal(err)
+	} else if consecutiveFailedChecks != 0 {
+		t.Fatalf("expected 0 consecutive failed checks, got %d", consecutiveFailedChecks)
+	}
 
 	fetched, err := store.Slabs(account, slab2IDs)
 	if err != nil {
@@ -1542,6 +1595,95 @@ func TestPinSlabsRebindLostSector(t *testing.T) {
 		t.Fatal(err)
 	} else if fetched[0].Sectors[0].HostKey == nil || *fetched[0].Sectors[0].HostKey != hk {
 		t.Fatalf("expected sector rebound to host %x, got %v", hk, fetched[0].Sectors[0].HostKey)
+	}
+}
+
+// TestPinSlabsLostSectorWithoutHost asserts that an existing slab can be
+// pinned with a lost sector that has no host key, while a new slab can't.
+func TestPinSlabsLostSectorWithoutHost(t *testing.T) {
+	store := initPostgres(t, zaptest.NewLogger(t).Named("postgres"))
+
+	acc1 := proto.Account{1}
+	acc2 := proto.Account{2}
+	store.addTestAccount(t, types.PublicKey(acc1))
+	store.addTestAccount(t, types.PublicKey(acc2))
+	hk1 := store.addTestHost(t)
+	hk2 := store.addTestHost(t)
+	store.addTestContract(t, hk1)
+	store.addTestContract(t, hk2)
+
+	slab := slabs.SlabPinParams{
+		EncryptionKey: slabs.EncryptionKey{1},
+		MinShards:     1,
+		Sectors: []slabs.PinnedSector{
+			{Root: frand.Entropy256(), HostKey: hk1},
+			{Root: frand.Entropy256(), HostKey: hk2},
+		},
+	}
+	if _, err := store.PinSlabs(acc1, time.Time{}, slab); err != nil {
+		t.Fatal(err)
+	} else if err := store.MarkSectorsLost(hk1, []types.Hash256{slab.Sectors[0].Root}); err != nil {
+		t.Fatal(err)
+	}
+	before, err := store.SectorStats()
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// acc2 pins the slab the way a shared object returns it
+	shared := slab
+	shared.Sectors = slices.Clone(slab.Sectors)
+	shared.Sectors[0].HostKey = types.PublicKey{}
+	ids, err := store.PinSlabs(acc2, time.Time{}, shared)
+	if err != nil {
+		t.Fatal(err)
+	} else if len(ids) != 1 || ids[0] != slab.Digest() {
+		t.Fatalf("expected slab %v, got %v", slab.Digest(), ids)
+	}
+
+	// acc2 is charged for the slab
+	var pinnedData, pinnedSize uint64
+	if err := store.pool.QueryRow(t.Context(), "SELECT pinned_data, pinned_size FROM accounts WHERE public_key = $1", sqlPublicKey(acc2)).Scan(&pinnedData, &pinnedSize); err != nil {
+		t.Fatal(err)
+	} else if pinnedData != slab.DataSize() || pinnedSize != slab.Size() {
+		t.Fatalf("expected pinned data %d and size %d, got %d and %d", slab.DataSize(), slab.Size(), pinnedData, pinnedSize)
+	}
+
+	// the slab is pinned to acc2 and the sector is still lost
+	fetched, err := store.Slabs(acc2, ids)
+	if err != nil {
+		t.Fatal(err)
+	} else if len(fetched) != 1 || len(fetched[0].Sectors) != 2 {
+		t.Fatalf("unexpected slabs %+v", fetched)
+	} else if fetched[0].Sectors[0].HostKey != nil {
+		t.Fatalf("expected sector to stay lost, got host %v", fetched[0].Sectors[0].HostKey)
+	} else if fetched[0].Sectors[1].HostKey == nil || *fetched[0].Sectors[1].HostKey != hk2 {
+		t.Fatalf("expected sector on host %v, got %v", hk2, fetched[0].Sectors[1].HostKey)
+	}
+	if after, err := store.SectorStats(); err != nil {
+		t.Fatal(err)
+	} else if after != before {
+		t.Fatalf("expected sector stats %+v, got %+v", before, after)
+	}
+
+	// a stale copy doesn't rebind a sector lost since it was read
+	if err := store.MarkSectorsLost(hk2, []types.Hash256{slab.Sectors[1].Root}); err != nil {
+		t.Fatal(err)
+	} else if _, err := store.PinSlabs(acc2, time.Time{}, shared); err != nil {
+		t.Fatal(err)
+	} else if fetched, err := store.Slabs(acc2, ids); err != nil {
+		t.Fatal(err)
+	} else if fetched[0].Sectors[1].HostKey != nil {
+		t.Fatalf("expected sector to stay lost, got host %v", fetched[0].Sectors[1].HostKey)
+	}
+
+	// a new slab can't have a sector without a host key
+	newSlab := shared
+	newSlab.EncryptionKey = slabs.EncryptionKey{2}
+	if _, err := store.PinSlabs(acc2, time.Time{}, newSlab); !errors.Is(err, slabs.ErrInvalidPinParams) {
+		t.Fatalf("expected %v, got %v", slabs.ErrInvalidPinParams, err)
+	} else if _, err := store.Slabs(acc2, []slabs.SlabID{newSlab.Digest()}); !errors.Is(err, slabs.ErrSlabNotFound) {
+		t.Fatalf("expected %v, got %v", slabs.ErrSlabNotFound, err)
 	}
 }
 
@@ -1953,6 +2095,22 @@ func TestPinSectors(t *testing.T) {
 	} else if sectorHostID != hk2ID {
 		t.Fatal("PinSectors should not overwrite a migrated sector's host")
 	}
+
+	// trash and pin a root that no longer exists and a copy of a pinned root
+	// like pinning does, only the missing root stays trashed
+	missing := types.Hash256{5}
+	appended := []types.Hash256{missing, missing, {3}}
+	if err := store.AddSectorTrash(contractID1, appended); err != nil {
+		t.Fatal(err)
+	} else if err := store.PinSectors(contractID1, appended); err != nil {
+		t.Fatal(err)
+	} else if trash := store.contractTrash(t, contractID1); len(trash) != 2 {
+		t.Fatalf("expected the migrated and missing roots in the trash, got %v", trash)
+	} else if _, ok := trash[types.Hash256{1}]; !ok {
+		t.Fatalf("expected the migrated and missing roots in the trash, got %v", trash)
+	} else if _, ok := trash[missing]; !ok {
+		t.Fatalf("expected the migrated and missing roots in the trash, got %v", trash)
+	}
 }
 
 // collectUnhealthySlabs walks the cursor to the end and returns every unhealthy
@@ -2287,7 +2445,7 @@ func TestUnhealthySlabs(t *testing.T) {
 	}
 
 	// prune expired contract
-	err = store.PruneContractSectorsMap(0)
+	err = store.PruneContractSectorsMap(t.Context(), 0)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -2724,7 +2882,7 @@ func BenchmarkSlabs(b *testing.B) {
 	// 30 hosts to simulate default redundancy
 	var hks []types.PublicKey
 	for i := byte(0); i < 30; i++ {
-		hk := store.addTestHost(b, types.PublicKey{i})
+		hk := store.addTestHost(b, types.PublicKey{i + 1})
 		hks = append(hks, hk)
 		store.addTestContract(b, hk)
 	}
@@ -3135,7 +3293,7 @@ func BenchmarkUnhealthySlabs(b *testing.B) {
 	// hits some slabs but not all
 	var hks []types.PublicKey
 	for i := range byte(60) {
-		hk := store.addTestHost(b, types.PublicKey{i})
+		hk := store.addTestHost(b, types.PublicKey{i + 1})
 		store.addTestContract(b, hk, types.FileContractID(hk))
 		hks = append(hks, hk)
 	}
@@ -4111,7 +4269,7 @@ func BenchmarkRecordSlabMigrated(b *testing.B) {
 			objectKey := frand.Entropy256()
 			slabDigest := slabs.SlabID(frand.Entropy256())
 
-			batch.Queue(`INSERT INTO objects(object_key, account_id, encrypted_data_key, encrypted_meta_key, data_signature, meta_signature) VALUES ($1, $2, $3, $4, $5, $6)`,
+			batch.Queue(`INSERT INTO objects(object_key, account_id, encrypted_data_key, encrypted_meta_key, data_signature, meta_signature, size) VALUES ($1, $2, $3, $4, $5, $6, 0)`,
 				sqlHash256(objectKey), accountID, frand.Bytes(72), frand.Bytes(72), frand.Bytes(64), frand.Bytes(64))
 			objectID++
 

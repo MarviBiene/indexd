@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"database/sql"
 	"errors"
+	"maps"
 	"math"
 	"reflect"
 	"slices"
@@ -20,6 +21,11 @@ import (
 	"go.uber.org/zap/zaptest"
 	"lukechampine.com/frand"
 )
+
+type eventCursors struct {
+	personal slabs.Cursor
+	space    slabs.Cursor
+}
 
 func TestSlab(t *testing.T) {
 	store := initPostgres(t, zaptest.NewLogger(t).Named("postgres"))
@@ -239,6 +245,15 @@ func TestMarkSlabRepaired(t *testing.T) {
 		}
 	}
 
+	// assert the backoff doesn't overflow and the counter saturates
+	for _, n := range []int{21, 22, 62, 63, math.MaxInt16 - 1, math.MaxInt16} {
+		if _, err := store.pool.Exec(t.Context(), "UPDATE slabs SET consecutive_failed_repairs = $1", n); err != nil {
+			t.Fatal(err)
+		}
+		simulateFailedRepair()
+		assertSlabState(min(n+1, math.MaxInt16), time.Now().Add(maxRepairBackoff))
+	}
+
 	// assert state after successful repair
 	oneHourAgo := time.Now().Add(-1 * time.Hour)
 	_, err = store.pool.Exec(t.Context(), "UPDATE slabs SET next_repair_attempt = $1", oneHourAgo)
@@ -247,6 +262,88 @@ func TestMarkSlabRepaired(t *testing.T) {
 	}
 	simulateSuccessfulRepair()
 	assertSlabState(0, oneHourAgo)
+}
+
+// drainSlabEvents resets the event positions of the slabs marked for
+// republishing, standing in for a completed maintenance tick.
+func (s *Store) drainSlabEvents(t testing.TB) {
+	t.Helper()
+	if err := s.RepublishPendingSlabEvents(); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// assertNoObjectEvent asserts no event follows the cursors in any listing.
+func (s *Store) assertNoObjectEvent(t testing.TB, account proto.Account, space types.PublicKey, cursors *eventCursors) {
+	t.Helper()
+	s.assertObjectEvents(t, account, space, cursors, false)
+}
+
+// assertObjectEvents asserts keys are the only events after the cursors in
+// every listing and moves the cursors past them.
+func (s *Store) assertObjectEvents(t testing.TB, account proto.Account, space types.PublicKey, cursors *eventCursors, unrecoverable bool, keys ...types.Hash256) {
+	t.Helper()
+	s.drainSlabEvents(t)
+
+	objectEvents := s.listEvents(t, account, cursors.personal)
+	spaceEvents, err := s.ListSpaceObjects(account, space, cursors.space, 10)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for name, events := range map[string][]slabs.ObjectEvent{"objects": objectEvents, "space objects": spaceEvents} {
+		if len(events) != len(keys) {
+			t.Fatal(name, "unexpected", len(events))
+		}
+		for _, e := range events {
+			if !slices.Contains(keys, e.Key) || e.Deleted || e.Object == nil || e.Unrecoverable != unrecoverable {
+				t.Fatal(name, "unexpected", e.Key, e.Deleted, e.Object == nil, e.Unrecoverable)
+			}
+		}
+	}
+
+	slablessEvents, err := s.ListObjectsWithoutSlabs(account, cursors.personal, 10)
+	if err != nil {
+		t.Fatal(err)
+	}
+	slablessSpaceEvents, err := s.ListSpaceObjectsWithoutSlabs(account, space, cursors.space, 10)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for name, events := range map[string][]slabs.ObjectEventWithoutSlabs{"objects without slabs": slablessEvents, "space objects without slabs": slablessSpaceEvents} {
+		if len(events) != len(keys) {
+			t.Fatal(name, "unexpected", len(events))
+		}
+		for _, e := range events {
+			if !slices.Contains(keys, e.Key) || e.Deleted || e.Object == nil || e.Unrecoverable != unrecoverable {
+				t.Fatal(name, "unexpected", e.Key, e.Deleted, e.Object == nil, e.Unrecoverable)
+			}
+		}
+	}
+
+	if len(keys) == 0 {
+		return
+	}
+	last := objectEvents[len(objectEvents)-1]
+	cursors.personal = slabs.Cursor{After: last.UpdatedAt, Key: last.Key}
+	last = spaceEvents[len(spaceEvents)-1]
+	cursors.space = slabs.Cursor{After: last.UpdatedAt, Key: last.Key}
+}
+
+// latestEventCursors returns cursors past every published event.
+func (s *Store) latestEventCursors(t testing.TB, account proto.Account, space types.PublicKey) (cursors eventCursors) {
+	t.Helper()
+	if events := s.listEvents(t, account, slabs.Cursor{}); len(events) > 0 {
+		last := events[len(events)-1]
+		cursors.personal = slabs.Cursor{After: last.UpdatedAt, Key: last.Key}
+	}
+
+	if events, err := s.ListSpaceObjects(account, space, slabs.Cursor{}, 10); err != nil {
+		t.Fatal(err)
+	} else if len(events) > 0 {
+		last := events[len(events)-1]
+		cursors.space = slabs.Cursor{After: last.UpdatedAt, Key: last.Key}
+	}
+	return
 }
 
 func TestMarkSlabUnrecoverable(t *testing.T) {
@@ -261,7 +358,24 @@ func TestMarkSlabUnrecoverable(t *testing.T) {
 	// add two slabs and lose all of their sectors so both need repair
 	slab1 := newTestSlab(host)
 	slabID1 := store.pinTestSlabs(t, account, slab1)[0]
-	slabID2 := store.pinTestSlab(t, account, 1, []types.PublicKey{host, host})
+	slab2 := newTestSlab(host)
+	slabID2 := store.pinTestSlabs(t, account, slab2)[0]
+
+	// pin objects referencing the slabs, both personally and into a space
+	space := store.addTestSpace(t, account).PublicKey()
+	objectA := store.pinRandomSpaceObject(t, account, space, []slabs.SlabSlice{slab1.Slice(0, 100)})
+	objectB := store.pinRandomSpaceObject(t, account, space, []slabs.SlabSlice{slab2.Slice(0, 100)})
+
+	// a second account pins the same slab and the same object
+	other := proto.Account{2}
+	store.addTestAccount(t, types.PublicKey(other))
+	otherSpace := store.addTestSpace(t, other).PublicKey()
+	store.pinTestSlabs(t, other, slab1)
+	store.pinRandomSpaceObject(t, other, otherSpace, objectA.Slabs)
+
+	cursors := store.latestEventCursors(t, account, space)
+	otherCursors := store.latestEventCursors(t, other, otherSpace)
+
 	loseAllSectors := func() {
 		t.Helper()
 		if _, err := store.pool.Exec(t.Context(), `UPDATE sectors SET host_id = NULL`); err != nil {
@@ -284,15 +398,15 @@ func TestMarkSlabUnrecoverable(t *testing.T) {
 
 	assertUnrecoverable := func(slabID slabs.SlabID, expected string) {
 		t.Helper()
-		var unrecoverable bool
+		var neverRepairable bool
 		var reason sql.NullString
 		if err := store.pool.QueryRow(t.Context(), `
-			SELECT unrecoverable, unrecoverable_reason
+			SELECT unrecoverable_since IS NOT DISTINCT FROM 'epoch', unrecoverable_reason
 			FROM slabs
-			WHERE digest = $1`, sqlHash256(slabID)).Scan(&unrecoverable, &reason); err != nil {
+			WHERE digest = $1`, sqlHash256(slabID)).Scan(&neverRepairable, &reason); err != nil {
 			t.Fatal(err)
-		} else if unrecoverable != (expected != "") {
-			t.Fatalf("expected unrecoverable %v, got %v", expected != "", unrecoverable)
+		} else if neverRepairable != (expected != "") {
+			t.Fatalf("expected never repairable %v, got %v", expected != "", neverRepairable)
 		} else if reason.String != expected {
 			t.Fatalf("expected reason %q, got %q", expected, reason.String)
 		}
@@ -311,6 +425,29 @@ func TestMarkSlabUnrecoverable(t *testing.T) {
 		}
 	}
 
+	assertPageFlags := func(expected map[types.Hash256]bool) {
+		t.Helper()
+		assertFlags := func(listing string, events []slabs.ObjectEventWithoutSlabs, err error) {
+			t.Helper()
+			if err != nil {
+				t.Fatal(err)
+			}
+			flags := make(map[types.Hash256]bool, len(events))
+			for _, e := range events {
+				if !e.Deleted {
+					flags[e.Key] = e.Unrecoverable
+				}
+			}
+			if !maps.Equal(flags, expected) {
+				t.Fatal(listing+": unexpected", flags)
+			}
+		}
+		events, err := store.ListObjectsWithoutSlabs(account, slabs.Cursor{}, 10)
+		assertFlags("objects without slabs", events, err)
+		events, err = store.ListSpaceObjectsWithoutSlabs(account, space, slabs.Cursor{}, 10)
+		assertFlags("space objects without slabs", events, err)
+	}
+
 	// both slabs need repair
 	assertUnhealthySlabs(slabID1, slabID2)
 	assertUnrecoverable(slabID1, "")
@@ -322,28 +459,60 @@ func TestMarkSlabUnrecoverable(t *testing.T) {
 	}
 	assertUnrecoverable(slabID1, "shard root mismatch")
 	assertUnhealthySlabs(slabID2)
+	store.assertObjectEvents(t, account, space, &cursors, true, objectA.ID())
+	store.assertObjectEvents(t, other, otherSpace, &otherCursors, true, objectA.ID())
+	assertPageFlags(map[types.Hash256]bool{objectA.ID(): true, objectB.ID(): false})
 
-	// marking it again keeps the original reason
+	// marking it again keeps the original reason and republishes nothing
 	if err := store.MarkSlabUnrecoverable(slabID1, "some other reason"); err != nil {
 		t.Fatal(err)
 	}
 	assertUnrecoverable(slabID1, "shard root mismatch")
+	store.assertNoObjectEvent(t, account, space, &cursors)
+	store.assertNoObjectEvent(t, other, otherSpace, &otherCursors)
+
+	// an object pinned after the slab was marked is flagged too
+	objectC := store.pinRandomSpaceObject(t, account, space, []slabs.SlabSlice{slab1.Slice(0, 50)})
+	store.assertObjectEvents(t, account, space, &cursors, true, objectC.ID())
+	assertPageFlags(map[types.Hash256]bool{objectA.ID(): true, objectB.ID(): false, objectC.ID(): true})
 
 	// an unknown slab is not found
 	if err := store.MarkSlabUnrecoverable(slabs.SlabID(frand.Entropy256()), "shard root mismatch"); !errors.Is(err, slabs.ErrSlabNotFound) {
 		t.Fatalf("expected ErrSlabNotFound, got %v", err)
 	}
 
-	// re-pinning the exact same slab revives it with a clean repair state
+	// a re-pin that rebinds no sector leaves it unrecoverable, whether it
+	// carries lost sectors or names a host without a good contract
+	lost := slab1
+	lost.Sectors = slices.Clone(slab1.Sectors)
+	lost.Sectors[0].HostKey = types.PublicKey{}
+	badHost := slab1
+	badHost.Sectors = slices.Clone(slab1.Sectors)
+	for i := range badHost.Sectors {
+		badHost.Sectors[i].HostKey = store.addTestHost(t)
+	}
+	for _, params := range []slabs.SlabPinParams{lost, badHost} {
+		store.pinTestSlabs(t, account, params)
+		assertUnrecoverable(slabID1, "shard root mismatch")
+	}
+
+	// a failed repair keeps the epoch mark
 	if err := store.MarkSlabRepaired(slabID1, false); err != nil {
 		t.Fatal(err)
 	}
 	assertFailedRepairs(slabID1, 1)
+	store.assertNoObjectEvent(t, account, space, &cursors)
+
+	// re-pinning the exact same slab revives it with a clean repair state
 	if id := store.pinTestSlabs(t, account, slab1)[0]; id != slabID1 {
 		t.Fatalf("expected re-pin to return slab %v, got %v", slabID1, id)
 	}
 	assertUnrecoverable(slabID1, "")
 	assertFailedRepairs(slabID1, 0)
+
+	// the second pin republishes both of the account's objects on the slab
+	store.assertObjectEvents(t, account, space, &cursors, false, objectA.ID(), objectC.ID())
+	store.assertObjectEvents(t, other, otherSpace, &otherCursors, false, objectA.ID())
 
 	// the revived slab is handed out for repair again once it needs it
 	loseAllSectors()
@@ -354,6 +523,538 @@ func TestMarkSlabUnrecoverable(t *testing.T) {
 		t.Fatal(err)
 	} else if stats.UnrecoverableSlabs != 0 {
 		t.Fatalf("expected 0 unrecoverable slabs, got %d", stats.UnrecoverableSlabs)
+	}
+
+	shared := slabs.PinnedSector{Root: frand.Entropy256(), HostKey: host}
+	bound := slabs.PinnedSector{Root: frand.Entropy256(), HostKey: host}
+	slab3 := newTestSlab(host, shared, bound)
+	ids := store.pinTestSlabs(t, account, slab3, newTestSlab(host, shared), newTestSlab(host, bound))
+	if err := store.MarkSectorsLost(host, []types.Hash256{shared.Root}); err != nil {
+		t.Fatal(err)
+	}
+	for _, id := range ids {
+		if err := store.MarkSlabUnrecoverable(id, "shard root mismatch"); err != nil {
+			t.Fatal(err)
+		}
+	}
+	store.pinTestSlabs(t, account, slab3)
+	assertUnrecoverable(ids[0], "")
+	assertUnrecoverable(ids[1], "")
+	assertUnrecoverable(ids[2], "shard root mismatch")
+
+	// tombstones are not republished, the other account's live object is
+	if err := store.DeleteObject(account, objectC.ID()); err != nil {
+		t.Fatal(err)
+	} else if err := store.DeleteSpaceObject(account, space, objectC.ID()); err != nil {
+		t.Fatal(err)
+	} else if err := store.DeleteObject(account, objectA.ID()); err != nil {
+		t.Fatal(err)
+	} else if err := store.DeleteSpaceObject(account, space, objectA.ID()); err != nil {
+		t.Fatal(err)
+	}
+	cursors = store.latestEventCursors(t, account, space)
+	if err := store.MarkSlabUnrecoverable(slabID1, "shard root mismatch"); err != nil {
+		t.Fatal(err)
+	}
+	store.assertNoObjectEvent(t, account, space, &cursors)
+	store.assertObjectEvents(t, other, otherSpace, &otherCursors, true, objectA.ID())
+
+	// a pin racing an uncommitted mark publishes the old state, the drain republishes it after the client's cursor
+	markTx, err := store.pool.Begin(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = markTx.Rollback(t.Context()) }()
+	if _, err := markTx.Exec(t.Context(), `UPDATE slabs SET unrecoverable_since = 'epoch', unrecoverable_reason = $2 WHERE digest = $1`, sqlHash256(slabID2), "shard root mismatch"); err != nil {
+		t.Fatal(err)
+	}
+
+	repinned := make(chan error, 1)
+	go func() { repinned <- store.PinObject(account, objectB.PinRequest()) }()
+	select {
+	case err := <-repinned:
+		if err != nil {
+			t.Fatal(err)
+		}
+	case <-time.After(5 * time.Second):
+		_ = markTx.Rollback(t.Context())
+		<-repinned
+		t.Fatal("the pin waited for the uncommitted mark")
+	}
+
+	stale := store.listEvents(t, account, cursors.personal)
+	if len(stale) != 1 {
+		t.Fatal("unexpected", len(stale))
+	} else if stale[0].Key != objectB.ID() || stale[0].Unrecoverable {
+		t.Fatal("unexpected", stale[0].Key, stale[0].Unrecoverable)
+	}
+	consumed := slabs.Cursor{After: stale[0].UpdatedAt, Key: stale[0].Key}
+
+	if err := markTx.Commit(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	store.drainSlabEvents(t)
+	if events := store.listEvents(t, account, consumed); len(events) != 1 {
+		t.Fatal("unexpected", len(events))
+	} else if events[0].Key != objectB.ID() || !events[0].Unrecoverable {
+		t.Fatal("unexpected", events[0].Key, events[0].Unrecoverable)
+	}
+
+	// reviving the slab republishes its objects in both scopes
+	cursors = store.latestEventCursors(t, account, space)
+	if _, err := store.PinSlabs(account, time.Time{}, slab2); err != nil {
+		t.Fatal(err)
+	}
+	store.assertObjectEvents(t, account, space, &cursors, false, objectB.ID())
+
+	// revive both slabs while an object pin holds its slab and event locks
+	if err := store.MarkSlabUnrecoverable(slabID2, "shard root mismatch"); err != nil {
+		t.Fatal(err)
+	}
+	pinTx, err := store.pool.Begin(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = pinTx.Rollback(t.Context()) }()
+	if _, err := pinTx.Exec(t.Context(), `SELECT digest FROM slabs WHERE digest = $1 FOR KEY SHARE`, sqlHash256(slabID1)); err != nil {
+		t.Fatal(err)
+	} else if _, err := pinTx.Exec(t.Context(), `SELECT object_key FROM object_events WHERE object_key = $1 FOR UPDATE`, sqlHash256(objectB.ID())); err != nil {
+		t.Fatal(err)
+	}
+	revived := make(chan error, 1)
+	go func() {
+		_, err := store.PinSlabs(account, time.Time{}, slab2, slab1)
+		revived <- err
+	}()
+	select {
+	case err := <-revived:
+		if err != nil {
+			t.Fatal(err)
+		}
+	case <-time.After(5 * time.Second):
+		_ = pinTx.Rollback(t.Context())
+		<-revived
+		t.Fatal("the revive waited for the object pin")
+	}
+}
+
+// TestRepublishPendingSlabEvents asserts the drain does not hold up ordinary
+// publishing and republishes a flip once it commits.
+func TestRepublishPendingSlabEvents(t *testing.T) {
+	store := initPostgres(t, zap.NewNop())
+
+	// pin the same object on two slabs in both scopes
+	account := proto.Account{1}
+	store.addTestAccount(t, types.PublicKey(account))
+	host := store.addTestHost(t)
+	store.addTestContract(t, host)
+	marked := newTestSlab(host)
+	other := newTestSlab(host)
+	markedIDs := store.pinTestSlabs(t, account, marked, other)
+	space := store.addTestSpace(t, account).PublicKey()
+	objectA := store.pinRandomSpaceObject(t, account, space, []slabs.SlabSlice{marked.Slice(0, 100), other.Slice(0, 100)})
+
+	events := store.listEvents(t, account, slabs.Cursor{})
+	if len(events) != 1 {
+		t.Fatal("unexpected", len(events))
+	}
+	cursor := slabs.Cursor{After: events[0].UpdatedAt, Key: events[0].Key}
+
+	assertPending := func(expected int) {
+		t.Helper()
+		var pending int
+		if err := store.pool.QueryRow(t.Context(), `SELECT count(*) FROM slab_republish_queue`).Scan(&pending); err != nil {
+			t.Fatal(err)
+		} else if pending != expected {
+			t.Fatal("unexpected", pending)
+		}
+	}
+
+	for _, id := range markedIDs {
+		if err := store.MarkSlabUnrecoverable(id, "shard root mismatch"); err != nil {
+			t.Fatal(err)
+		}
+	}
+	assertPending(len(markedIDs))
+
+	// hold the object's event row, the drain has to wait for it
+	lockTx, err := store.pool.Begin(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = lockTx.Rollback(t.Context()) }()
+	if _, err := lockTx.Exec(t.Context(), `SELECT object_key FROM object_events WHERE object_key = $1 FOR UPDATE`, sqlHash256(objectA.ID())); err != nil {
+		t.Fatal(err)
+	}
+
+	drained := make(chan error, 1)
+	go func() {
+		drained <- store.RepublishPendingSlabEvents()
+		close(drained)
+	}()
+	t.Cleanup(func() { <-drained })
+
+	if !store.waitBlockedBy(t, lockTx) {
+		t.Fatal("the drain did not wait for the event row")
+	}
+
+	// the waiting drain has not locked the space event yet
+	if _, err := lockTx.Exec(t.Context(), `SELECT object_key FROM space_object_events WHERE object_key = $1 FOR UPDATE NOWAIT`, sqlHash256(objectA.ID())); err != nil {
+		t.Fatal(err)
+	}
+
+	// an object on another slab is published while the drain waits
+	healthy := newTestSlab(host)
+	store.pinTestSlabs(t, account, healthy)
+	objectB := store.pinRandomObject(t, account, []slabs.SlabSlice{healthy.Slice(0, 100)})
+	events = store.listEvents(t, account, cursor)
+	if len(events) != 1 {
+		t.Fatal("unexpected", len(events))
+	} else if events[0].Key != objectB.ID() || events[0].Unrecoverable {
+		t.Fatal("unexpected", events[0].Key, events[0].Unrecoverable)
+	}
+	cursor = slabs.Cursor{After: events[0].UpdatedAt, Key: events[0].Key}
+
+	if err := lockTx.Commit(t.Context()); err != nil {
+		t.Fatal(err)
+	} else if err := <-drained; err != nil {
+		t.Fatal(err)
+	}
+	assertPending(0)
+
+	events = store.listEvents(t, account, cursor)
+	if len(events) != 1 {
+		t.Fatal("unexpected", len(events))
+	} else if events[0].Key != objectA.ID() || !events[0].Unrecoverable {
+		t.Fatal("unexpected", events[0].Key, events[0].Unrecoverable)
+	}
+	cursor = slabs.Cursor{After: events[0].UpdatedAt, Key: events[0].Key}
+
+	// a slab queued by a migration and then revived in a transaction that has
+	// not committed republishes the old state, the revive follows once it commits
+	if err := store.RecordSlabMigrated(markedIDs[0]); err != nil {
+		t.Fatal(err)
+	}
+	flipTx, err := store.pool.Begin(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = flipTx.Rollback(t.Context()) }()
+	if _, err := flipTx.Exec(t.Context(), `UPDATE slabs SET unrecoverable_since = NULL, unrecoverable_reason = NULL WHERE digest = ANY($1)`, []sqlHash256{sqlHash256(markedIDs[0]), sqlHash256(markedIDs[1])}); err != nil {
+		t.Fatal(err)
+	}
+	store.drainSlabEvents(t)
+	assertPending(0)
+	events = store.listEvents(t, account, cursor)
+	if len(events) != 1 || events[0].Key != objectA.ID() || !events[0].Unrecoverable {
+		t.Fatal("unexpected", events)
+	}
+	cursor = slabs.Cursor{After: events[0].UpdatedAt, Key: events[0].Key}
+
+	if err := flipTx.Commit(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	assertPending(2)
+	store.drainSlabEvents(t)
+	assertPending(0)
+	if events := store.listEvents(t, account, cursor); len(events) != 1 || events[0].Key != objectA.ID() || events[0].Unrecoverable {
+		t.Fatal("unexpected", events)
+	}
+}
+
+// TestPinObjectDuringMark asserts a pin waiting to write its event row still
+// delivers a mark that commits and drains while it waits.
+func TestPinObjectDuringMark(t *testing.T) {
+	store := initPostgres(t, zap.NewNop())
+
+	// add account, host, contract and a slab two objects reference
+	account := proto.Account{1}
+	store.addTestAccount(t, types.PublicKey(account))
+	host := store.addTestHost(t)
+	store.addTestContract(t, host)
+	slab := newTestSlab(host)
+	slabID := store.pinTestSlabs(t, account, slab)[0]
+	target := store.pinRandomObject(t, account, []slabs.SlabSlice{slab.Slice(0, 100)})
+	keeper := store.pinRandomObject(t, account, []slabs.SlabSlice{slab.Slice(100, 100)})
+
+	// the keeper keeps the slab pinned while the target is deleted
+	if err := store.DeleteObject(account, target.ID()); err != nil {
+		t.Fatal(err)
+	}
+	events := store.listEvents(t, account, slabs.Cursor{})
+	if len(events) != 2 {
+		t.Fatal("unexpected", len(events))
+	}
+	last := events[len(events)-1]
+	cursor := slabs.Cursor{After: last.UpdatedAt, Key: last.Key}
+
+	// hold the tombstone, the pin has to wait for it
+	lockTx, err := store.pool.Begin(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = lockTx.Rollback(t.Context()) }()
+	if _, err := lockTx.Exec(t.Context(), `SELECT object_key FROM object_events WHERE object_key = $1 FOR UPDATE`, sqlHash256(target.ID())); err != nil {
+		t.Fatal(err)
+	}
+
+	pinned := make(chan error, 1)
+	go func() {
+		pinned <- store.PinObject(account, target.PinRequest())
+		close(pinned)
+	}()
+	t.Cleanup(func() { <-pinned })
+
+	if !store.waitBlockedBy(t, lockTx) {
+		t.Fatal("the pin did not wait for the event row")
+	}
+
+	// the pin's slab references are invisible to the drain, only its own event
+	// can carry the mark
+	if err := store.MarkSlabUnrecoverable(slabID, "shard root mismatch"); err != nil {
+		t.Fatal(err)
+	}
+	store.drainSlabEvents(t)
+
+	if err := lockTx.Commit(t.Context()); err != nil {
+		t.Fatal(err)
+	} else if err := <-pinned; err != nil {
+		t.Fatal(err)
+	}
+
+	events = store.listEvents(t, account, cursor)
+	if len(events) != 2 {
+		t.Fatal("unexpected", len(events))
+	}
+	for _, e := range events {
+		if e.Key != target.ID() && e.Key != keeper.ID() {
+			t.Fatal("unexpected", e.Key)
+		} else if e.Deleted || e.Object == nil || !e.Unrecoverable {
+			t.Fatal("unexpected", e.Key, e.Deleted, e.Object == nil, e.Unrecoverable)
+		}
+	}
+}
+
+// TestRepinningDuringRepublish asserts repinning a slab does not wait for a drain
+// that claimed the slab and is stuck on an event row.
+func TestRepinningDuringRepublish(t *testing.T) {
+	store := initPostgres(t, zap.NewNop())
+
+	// pin an object on a slab and publish its event
+	account := proto.Account{1}
+	store.addTestAccount(t, types.PublicKey(account))
+	host := store.addTestHost(t)
+	store.addTestContract(t, host)
+	slab := newTestSlab(host)
+	slabID := store.pinTestSlabs(t, account, slab)[0]
+	obj := store.pinRandomObject(t, account, []slabs.SlabSlice{slab.Slice(0, 100)})
+	store.publishEvents(t)
+
+	// marking the slab queues it for the drain
+	if err := store.MarkSlabUnrecoverable(slabID, "shard root mismatch"); err != nil {
+		t.Fatal(err)
+	}
+
+	// hold the object's event row, like an in-flight pin or delete would
+	lockTx, err := store.pool.Begin(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = lockTx.Rollback(t.Context()) }()
+	if _, err := lockTx.Exec(t.Context(), `SELECT object_key FROM object_events WHERE object_key = $1 FOR UPDATE`, sqlHash256(obj.ID())); err != nil {
+		t.Fatal(err)
+	}
+
+	// the drain claims the slab's queue row and waits for the event row
+	drained := make(chan error, 1)
+	go func() { drained <- store.RepublishPendingSlabEvents() }()
+	t.Cleanup(func() { <-drained })
+	if !store.waitBlockedBy(t, lockTx) {
+		t.Fatal("the drain did not wait for the event row")
+	}
+
+	// repinning the slab queues it again while the drain still holds its row
+	repinned := make(chan error, 1)
+	go func() {
+		_, err := store.PinSlabs(account, time.Time{}, slab)
+		repinned <- err
+	}()
+	select {
+	case err := <-repinned:
+		if err != nil {
+			t.Fatal(err)
+		}
+	case <-time.After(5 * time.Second):
+		_ = lockTx.Rollback(t.Context())
+		<-repinned
+		t.Fatal("repinning waited for the drain")
+	}
+}
+
+// backdateRecoveryWindow starts the slab's recovery window age ago.
+func (s *Store) backdateRecoveryWindow(t testing.TB, slabID slabs.SlabID, age time.Duration) {
+	t.Helper()
+	if _, err := s.pool.Exec(t.Context(), `UPDATE slabs SET unrecoverable_since = $2 WHERE digest = $1`, sqlHash256(slabID), time.Now().Add(-age)); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// TestRecordFailedSlabRecovery tests the slab's recovery window.
+func TestRecordFailedSlabRecovery(t *testing.T) {
+	const reason = "shard recovery failed"
+	store := initPostgres(t, zaptest.NewLogger(t).Named("postgres"))
+
+	// add account, host, contract and slab
+	account := proto.Account{1}
+	store.addTestAccount(t, types.PublicKey(account))
+	hk := store.addTestHost(t)
+	store.addTestContract(t, hk)
+	params := newTestSlab(hk)
+	slabID := store.pinTestSlabs(t, account, params)[0]
+
+	// pin an object referencing the slab, both personally and into a space
+	space := store.addTestSpace(t, account).PublicKey()
+	object := store.pinRandomSpaceObject(t, account, space, []slabs.SlabSlice{params.Slice(0, 100)})
+	cursors := store.latestEventCursors(t, account, space)
+
+	assertUnhealthySlabs := func(expected ...slabs.SlabID) {
+		t.Helper()
+		resetNextRepairAttempt(t, store)
+		if got := collectUnhealthySlabs(t, store); !slices.Equal(got, expected) {
+			t.Fatalf("expected unhealthy slabs %v, got %v", expected, got)
+		}
+	}
+	recordFailure := func(expected bool) {
+		t.Helper()
+		if unrecoverable, err := store.RecordFailedSlabRecovery(slabID, reason); err != nil {
+			t.Fatal(err)
+		} else if unrecoverable != expected {
+			t.Fatalf("expected failure to mark slab unrecoverable %v, got %v", expected, unrecoverable)
+		}
+	}
+	// recoveryState returns the start of the slab's recovery window and the
+	// reason it was marked unrecoverable
+	recoveryState := func() (since sql.NullTime, reason sql.NullString) {
+		t.Helper()
+		if err := store.pool.QueryRow(t.Context(), `SELECT unrecoverable_since, unrecoverable_reason FROM slabs WHERE digest = $1`, sqlHash256(slabID)).Scan(&since, &reason); err != nil {
+			t.Fatal(err)
+		}
+		return
+	}
+	loseAllSectors := func() {
+		t.Helper()
+		if _, err := store.pool.Exec(t.Context(), `UPDATE sectors SET host_id = NULL`); err != nil {
+			t.Fatal(err)
+		}
+	}
+	restoreAllSectors := func() {
+		t.Helper()
+		if _, err := store.pool.Exec(t.Context(), `UPDATE sectors SET host_id = (SELECT id FROM hosts)`); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	// a failed recovery while the slab's sectors are still stored on a host,
+	// e.g. because the host was unreachable, doesn't start the recovery window
+	recordFailure(false)
+	if since, _ := recoveryState(); since.Valid {
+		t.Fatalf("expected no recovery window, got %v", since.Time)
+	}
+
+	// a failed recovery once its sectors are lost starts the recovery window
+	// without marking the slab unrecoverable
+	loseAllSectors()
+	recordFailure(false)
+	if since, reason := recoveryState(); !since.Valid || time.Since(since.Time) > time.Minute {
+		t.Fatalf("expected recovery window to start now, got %v", since)
+	} else if reason.Valid {
+		t.Fatalf("expected no reason, got %q", reason.String)
+	}
+	assertUnhealthySlabs(slabID)
+	store.assertNoObjectEvent(t, account, space, &cursors)
+
+	// failures within the recovery window continue it
+	store.backdateRecoveryWindow(t, slabID, slabs.RecoveryWindow-time.Hour)
+	recordFailure(false)
+	if since, reason := recoveryState(); time.Since(since.Time) < slabs.RecoveryWindow-time.Hour {
+		t.Fatalf("expected recovery window to continue, got %v", since)
+	} else if reason.Valid {
+		t.Fatalf("expected no reason, got %q", reason.String)
+	}
+	assertUnhealthySlabs(slabID)
+	store.assertNoObjectEvent(t, account, space, &cursors)
+
+	// a failed recovery once its sectors are stored on a host again resets the
+	// recovery window
+	restoreAllSectors()
+	recordFailure(false)
+	if since, _ := recoveryState(); since.Valid {
+		t.Fatalf("expected recovery window to be reset, got %v", since.Time)
+	}
+	loseAllSectors()
+	recordFailure(false)
+	if since, _ := recoveryState(); time.Since(since.Time) > time.Minute {
+		t.Fatalf("expected recovery window to start now, got %v", since)
+	}
+
+	// the first failure after the recovery window has passed marks the slab
+	// unrecoverable
+	store.backdateRecoveryWindow(t, slabID, slabs.RecoveryWindow)
+	assertUnhealthySlabs(slabID)
+	recordFailure(true)
+	if since, got := recoveryState(); time.Since(since.Time) < slabs.RecoveryWindow {
+		t.Fatalf("expected recovery window to be kept, got %v", since)
+	} else if got.String != reason {
+		t.Fatalf("expected reason %q, got %q", reason, got.String)
+	}
+	assertUnhealthySlabs()
+	store.assertObjectEvents(t, account, space, &cursors, true, object.ID())
+
+	// later failures don't report the slab as newly unrecoverable, and it
+	// stays unrecoverable even once its sectors are stored on a host again
+	recordFailure(false)
+	restoreAllSectors()
+	recordFailure(false)
+	if since, got := recoveryState(); !since.Valid || got.String != reason {
+		t.Fatalf("expected reason %q, got %q", reason, got.String)
+	}
+	store.assertNoObjectEvent(t, account, space, &cursors)
+	loseAllSectors()
+	assertUnhealthySlabs()
+
+	// a successful repair clears a window mark
+	if err := store.MarkSlabRepaired(slabID, true); err != nil {
+		t.Fatal(err)
+	} else if since, got := recoveryState(); since.Valid || got.Valid {
+		t.Fatal("unexpected", since, got)
+	}
+	store.assertObjectEvents(t, account, space, &cursors, false, object.ID())
+	assertUnhealthySlabs(slabID)
+
+	// a failed recovery keeps the reason of a slab that can never be fully
+	// repaired
+	if err := store.MarkSlabUnrecoverable(slabID, "shard root mismatch"); err != nil {
+		t.Fatal(err)
+	}
+	store.assertObjectEvents(t, account, space, &cursors, true, object.ID())
+	recordFailure(false)
+	if _, got := recoveryState(); got.String != "shard root mismatch" {
+		t.Fatalf("expected reason %q, got %q", "shard root mismatch", got.String)
+	}
+	store.assertNoObjectEvent(t, account, space, &cursors)
+	assertUnhealthySlabs()
+
+	// a successful repair keeps an epoch mark
+	if err := store.MarkSlabRepaired(slabID, true); err != nil {
+		t.Fatal(err)
+	} else if _, got := recoveryState(); got.String != "shard root mismatch" {
+		t.Fatalf("expected reason %q, got %q", "shard root mismatch", got.String)
+	}
+	store.assertNoObjectEvent(t, account, space, &cursors)
+
+	// an unknown slab is not found
+	if _, err := store.RecordFailedSlabRecovery(slabs.SlabID(frand.Entropy256()), reason); !errors.Is(err, slabs.ErrSlabNotFound) {
+		t.Fatalf("expected ErrSlabNotFound, got %v", err)
 	}
 }
 
@@ -412,26 +1113,43 @@ func TestPinnedSlab(t *testing.T) {
 		}
 	}
 
-	// assert the slab no longer contains the lost sectors
+	// assert the lost sectors are returned with a zero host key
 	slab, err = store.PinnedSlab(account, slabID)
 	if err != nil {
 		t.Fatal(err)
 	}
-	expected.Sectors = expected.Sectors[10:] // first 10 sectors are lost
+	for i := range expected.Sectors[:10] {
+		expected.Sectors[i].HostKey = types.PublicKey{}
+	}
 	if !reflect.DeepEqual(slab, expected) {
 		t.Fatalf("expected slab %v, got %v", expected, slab)
 	}
 
+	// so another account can pin it as is
+	acc2 := proto.Account{2}
+	store.addTestAccount(t, types.PublicKey(acc2))
+	rePin := slabs.SlabPinParams{Version: slab.Version, EncryptionKey: slab.EncryptionKey, MinShards: slab.MinShards, Sectors: slab.Sectors}
+	if ids, err := store.PinSlabs(acc2, time.Time{}, rePin); err != nil {
+		t.Fatal(err)
+	} else if ids[0] != slabID {
+		t.Fatalf("expected slab %v, got %v", slabID, ids[0])
+	}
+
 	// mark the remaining sectors as lost
-	for i := range slab.Sectors {
-		if err := store.MarkSectorsLost(slab.Sectors[i].HostKey, []types.Hash256{slab.Sectors[i].Root}); err != nil {
+	for _, sector := range slab.Sectors[10:] {
+		if err := store.MarkSectorsLost(sector.HostKey, []types.Hash256{sector.Root}); err != nil {
 			t.Fatal(err)
 		}
 	}
 
-	_, err = store.PinnedSlab(account, slabID)
-	if !errors.Is(err, slabs.ErrUnrecoverable) {
-		t.Fatalf("expected ErrUnrecoverable, got %v", err)
+	// a slab with every sector lost is still returned
+	for i := range expected.Sectors {
+		expected.Sectors[i].HostKey = types.PublicKey{}
+	}
+	if slab, err := store.PinnedSlab(account, slabID); err != nil {
+		t.Fatal(err)
+	} else if !reflect.DeepEqual(slab, expected) {
+		t.Fatalf("expected slab %v, got %v", expected, slab)
 	}
 }
 
@@ -922,7 +1640,7 @@ func benchmarkPruneSlabs(b *testing.B, numAccounts, objectsPerAccount int) {
 			objectKey := sqlHash256(frand.Entropy256())
 			if j%2 == 0 {
 				objectID++
-				batch.Queue(`INSERT INTO objects(object_key, account_id, encrypted_data_key, encrypted_meta_key, data_signature, meta_signature) VALUES ($1, $2, $3, $4, $5, $6)`, objectKey, accountID, frand.Bytes(72), frand.Bytes(72), frand.Bytes(64), frand.Bytes(64))
+				batch.Queue(`INSERT INTO objects(object_key, account_id, encrypted_data_key, encrypted_meta_key, data_signature, meta_signature, size) VALUES ($1, $2, $3, $4, $5, $6, 0)`, objectKey, accountID, frand.Bytes(72), frand.Bytes(72), frand.Bytes(64), frand.Bytes(64))
 			}
 			for k := range slabsPerObject {
 				slabID++

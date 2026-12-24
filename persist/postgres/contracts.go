@@ -143,6 +143,24 @@ WHERE c.state IN (0,1) AND c.renewed_to IS NULL
 			return fmt.Errorf("failed to query contract health statistics: %w", err)
 		}
 
+		var contractTax types.Currency
+		err = tx.QueryRow(ctx, sqlStatSelect(statContractTax)).Scan((*sqlCurrency)(&contractTax))
+		if err != nil {
+			return err
+		}
+
+		var numPendingPruneBackfills uint64
+		// bad contracts aren't pruned
+		err = tx.QueryRow(ctx, `
+			SELECT COUNT(*)
+			FROM contract_sectors_map csm
+			INNER JOIN contracts c ON c.contract_id = csm.contract_id
+			WHERE csm.prune_backfill_end > 0 AND c.good = TRUE
+		`).Scan(&numPendingPruneBackfills)
+		if err != nil {
+			return err
+		}
+
 		resp = contracts.Stats{
 			Contracts:             numContracts,
 			BadContracts:          numContracts - numGood,
@@ -155,6 +173,9 @@ WHERE c.state IN (0,1) AND c.renewed_to IS NULL
 			PermanentBanCapacity:  permanentBanCapacity,
 			Renewing:              numRenewing,
 
+			PendingPruneBackfills: numPendingPruneBackfills,
+
+			ContractTax:        contractTax,
 			LockedAllowance:    lockedAllowance,
 			RemainingAllowance: remainingAllowance,
 			TotalCapacity:      totalCapacity,
@@ -167,6 +188,16 @@ WHERE c.state IN (0,1) AND c.renewed_to IS NULL
 
 // UpdateContractRevision updates the contract revision in the database.
 func (s *Store) UpdateContractRevision(contract rhp.ContractRevision, usage proto.Usage) error {
+	return s.updateContractRevision(contract, usage, true)
+}
+
+// UpdateSyncedContractRevision records a balance change observed after a
+// resync. The host total is known but the underlying RPCs are not.
+func (s *Store) UpdateSyncedContractRevision(contract rhp.ContractRevision, usage proto.Usage) error {
+	return s.updateContractRevision(contract, usage, false)
+}
+
+func (s *Store) updateContractRevision(contract rhp.ContractRevision, usage proto.Usage, classified bool) error {
 	update := contract.Revision
 	return s.transaction(func(ctx context.Context, tx *txn) error {
 		var existingRevisionNumber uint64
@@ -179,8 +210,27 @@ func (s *Store) UpdateContractRevision(contract rhp.ContractRevision, usage prot
 			return fmt.Errorf("failed to update contract revision, the updated revision number %d is not strictly higher than the existing revision number %d", update.RevisionNumber, existingRevisionNumber)
 		}
 
-		query := `UPDATE contracts SET raw_revision = $1, revision_number = $2, capacity = $3, size = $4, remaining_allowance = $5, used_collateral = $6 WHERE contract_id = $7`
-		res, err := tx.Exec(ctx, query, sqlFileContract(update), update.RevisionNumber, update.Capacity, update.Filesize, sqlCurrency(update.RenterOutput.Value), sqlCurrency(contract.Revision.RiskedCollateral()), sqlHash256(contract.ID))
+		// Only the contract-paid RHP operations reach this path. Reads and
+		// writes paid from prepaid balances must not be counted a second time.
+		var spent contracts.ContractSpending
+		if classified {
+			spent.AppendSector = usage.Storage.Add(usage.Ingress)
+			spent.FreeSector = usage.RPC
+			spent.FundAccount = usage.AccountFunding
+			spent.SectorRoots = usage.Egress
+		}
+		query := `UPDATE contracts SET raw_revision = $1, revision_number = $2,
+			capacity = $3, size = $4, remaining_allowance = $5, used_collateral = $6,
+			append_sector_spending = append_sector_spending + $8,
+			free_sector_spending = free_sector_spending + $9,
+			fund_account_spending = fund_account_spending + $10,
+			sector_roots_spending = sector_roots_spending + $11
+			WHERE contract_id = $7`
+		res, err := tx.Exec(ctx, query, sqlFileContract(update), update.RevisionNumber,
+			update.Capacity, update.Filesize, sqlCurrency(update.RenterOutput.Value),
+			sqlCurrency(update.RiskedCollateral()), sqlHash256(contract.ID),
+			sqlCurrency(spent.AppendSector), sqlCurrency(spent.FreeSector),
+			sqlCurrency(spent.FundAccount), sqlCurrency(spent.SectorRoots))
 		if err != nil {
 			return fmt.Errorf("failed to update contract revision: %w", err)
 		} else if res.RowsAffected() != 1 {
@@ -438,9 +488,10 @@ func (s *Store) ContractsForBroadcasting(minBroadcast time.Time, limit int) ([]t
 }
 
 // ContractsForFunding returns up to 'limit' contracts for the given host key
-// that are good for funding ephemeral accounts with. The contracts are sorted
-// by the remaining allowance in descending fashion.
-func (s *Store) ContractsForFunding(hk types.PublicKey, limit int) ([]types.FileContractID, error) {
+// that are good for funding ephemeral accounts with and have a size less than
+// the given max contract size. The contracts are sorted by the remaining
+// allowance in descending fashion.
+func (s *Store) ContractsForFunding(hk types.PublicKey, maxContractSize uint64, limit int) ([]types.FileContractID, error) {
 	var fcids []types.FileContractID
 	err := s.transaction(func(ctx context.Context, tx *txn) error {
 		fcids = fcids[:0] // reuse same slice if transaction retries
@@ -458,10 +509,11 @@ WHERE
 	c.renewed_to IS NULL AND
 	c.good AND
 	c.remaining_allowance > 0 AND
+	c.size < $2 AND
 	c.proof_height > globals.scanned_height
 ORDER BY c.remaining_allowance DESC
-LIMIT $2
-`, sqlPublicKey(hk), limit)
+LIMIT $3
+`, sqlPublicKey(hk), maxContractSize, limit)
 		if err != nil {
 			return fmt.Errorf("failed to fetch contracts for funding: %w", err)
 		}
@@ -523,8 +575,24 @@ ORDER BY (c.capacity - c.size) DESC`, sqlPublicKey(hk), maxContractSize)
 	return fcids, nil
 }
 
-// ContractsForPruning returns usable contracts for the given host key that are
-// up for pruning. The contracts are sorted by size in descending fashion.
+// sqlContractNeedsPruning filters contracts aliased as c that need pruning.
+// It expects a globals CTE with the scanned height.
+const sqlContractNeedsPruning = `c.state IN (0, 1) AND
+	c.renewed_to IS NULL AND
+	c.good AND
+	c.remaining_allowance > 0 AND
+	c.next_prune < NOW() AND
+	c.proof_height > globals.scanned_height AND
+	EXISTS (
+		SELECT 1 FROM contract_sectors_map csm
+		WHERE csm.contract_id = c.contract_id AND (
+			csm.prune_backfill_end > 0 OR
+			EXISTS (SELECT 1 FROM sector_trash t WHERE t.contract_sectors_map_id = csm.id)
+		)
+	)`
+
+// ContractsForPruning returns usable contracts for the given host key that
+// need pruning. The contracts are sorted by size in descending fashion.
 func (s *Store) ContractsForPruning(hk types.PublicKey) ([]types.FileContractID, error) {
 	var fcids []types.FileContractID
 	err := s.transaction(func(ctx context.Context, tx *txn) error {
@@ -539,12 +607,7 @@ FROM contracts c
 CROSS JOIN globals
 WHERE
 	c.host_id = (SELECT id FROM hosts WHERE public_key = $1) AND
-	c.state IN (0, 1) AND
-	c.renewed_to IS NULL AND
-	c.good AND
-	c.remaining_allowance > 0 AND
-	c.next_prune < NOW() AND
-	c.proof_height > globals.scanned_height
+	`+sqlContractNeedsPruning+`
 ORDER BY c.size DESC`, sqlPublicKey(hk))
 		if err != nil {
 			return fmt.Errorf("failed to fetch contracts for pruning: %w", err)
@@ -562,6 +625,27 @@ ORDER BY c.size DESC`, sqlPublicKey(hk))
 		return nil, err
 	}
 	return fcids, nil
+}
+
+// ClaimContractForPruning claims a contract that is up for pruning by pushing
+// its next prune time claimDuration into the future. It reports whether the
+// contract was claimed.
+func (s *Store) ClaimContractForPruning(contractID types.FileContractID, claimDuration time.Duration) (bool, error) {
+	var claimed bool
+	if err := s.transaction(func(ctx context.Context, tx *txn) error {
+		res, err := tx.Exec(ctx, `
+UPDATE contracts
+SET next_prune = NOW() + make_interval(secs => $2)
+WHERE contract_id = $1 AND next_prune < NOW()`, sqlHash256(contractID), claimDuration.Seconds())
+		if err != nil {
+			return err
+		}
+		claimed = res.RowsAffected() == 1
+		return nil
+	}); err != nil {
+		return false, err
+	}
+	return claimed, nil
 }
 
 // ContractElement returns the contract element for the given contract ID.
@@ -643,6 +727,9 @@ WHERE fces.contract_id = contracts.contract_id AND current_height.scanned_height
 	})
 }
 
+// sqlSkipSectorTrash skips the sector trash update trigger for the current transaction.
+const sqlSkipSectorTrash = `SET LOCAL indexd.skip_sector_trash = 'on'`
+
 // PruneContractSectorsMap prunes the contract_sectors_map table of contracts
 // that have been expired for at least 'maxBlocksSinceExpiry' blocks.
 //
@@ -653,83 +740,102 @@ WHERE fces.contract_id = contracts.contract_id AND current_height.scanned_height
 // lost once it has no host, and cause the host to be blamed by
 // [Store.MarkSectorsLost] when it reports the sector missing on a subsequent
 // re-pin attempt.
-func (s *Store) PruneContractSectorsMap(maxBlocksSinceExpiry uint64) error {
-	return s.transaction(func(ctx context.Context, tx *txn) error {
-		// fetch rows to prune
-		var toPrune []int64
+//
+// Sectors are pruned in small batches to avoid holding locks for long. Locked
+// sectors are skipped and left for the next call.
+func (s *Store) PruneContractSectorsMap(ctx context.Context, maxBlocksSinceExpiry uint64) error {
+	var expired []int64
+	if err := s.transaction(func(ctx context.Context, tx *txn) error {
 		rows, err := tx.Query(ctx, `
-			WITH current_height AS (
-				SELECT scanned_height FROM global_settings
-			)
 			SELECT csm.id
 			FROM contract_sectors_map csm
-			CROSS JOIN current_height
 			INNER JOIN contracts c ON csm.contract_id = c.contract_id
-			WHERE current_height.scanned_height >= c.expiration_height + $1
+			CROSS JOIN global_settings gs
+			WHERE gs.scanned_height >= c.expiration_height + $1
 		`, maxBlocksSinceExpiry)
 		if err != nil {
 			return fmt.Errorf("failed to query contract_sectors_map for pruning: %w", err)
 		}
-		defer rows.Close()
+		expired, err = pgx.CollectRows(rows, pgx.RowTo[int64])
+		return err
+	}); err != nil {
+		return err
+	}
 
-		for rows.Next() {
-			var id int64
-			if err := rows.Scan(&id); err != nil {
-				return fmt.Errorf("failed to scan contract_sectors_map id: %w", err)
+	const batchSize = 1000
+	for _, contractMapID := range expired {
+		start := time.Now()
+		// no LIMIT or EXISTS, so stale stats can't make the planner bet on
+		// finding matches early
+		rows, err := s.pool.Query(ctx, `SELECT id FROM sectors WHERE contract_sectors_map_id = $1`, contractMapID)
+		if err != nil {
+			return fmt.Errorf("failed to query contract sectors: %w", err)
+		}
+		ids, err := pgx.CollectRows(rows, pgx.RowTo[int64])
+		if err != nil {
+			return fmt.Errorf("failed to collect contract sectors: %w", err)
+		}
+
+		var total int64
+		for batch := range slices.Chunk(ids, batchSize) {
+			if err := ctx.Err(); err != nil {
+				return err
 			}
-			toPrune = append(toPrune, id)
+			pruned, err := s.pruneContractSectorsBatch(contractMapID, batch)
+			if err != nil {
+				return fmt.Errorf("failed to prune contract sectors: %w", err)
+			}
+			total += pruned
 		}
-		if rows.Err() != nil {
-			return fmt.Errorf("failed to iterate over contract_sectors_map rows: %w", rows.Err())
-		} else if len(toPrune) == 0 {
+
+		// sectors that were skipped still reference the map, the next call
+		// retries them
+		if total == int64(len(ids)) {
+			if _, err := s.pool.Exec(ctx, `DELETE FROM contract_sectors_map WHERE id = $1`, contractMapID); err != nil {
+				return fmt.Errorf("failed to prune contract_sectors_map: %w", err)
+			}
+		}
+		s.log.Debug("pruned contract sectors", zap.Int64("contractMapID", contractMapID), zap.Int64("sectors", total), zap.Duration("elapsed", time.Since(start)))
+	}
+	return nil
+}
+
+// pruneContractSectorsBatch detaches the given sectors from the contract and
+// their host. Locked sectors are skipped.
+func (s *Store) pruneContractSectorsBatch(contractMapID int64, ids []int64) (pruned int64, err error) {
+	err = s.transaction(func(ctx context.Context, tx *txn) error {
+		if _, err := tx.Exec(ctx, sqlSkipSectorTrash); err != nil {
+			return err
+		}
+		res, err := tx.Exec(ctx, `
+			UPDATE sectors
+			SET contract_sectors_map_id = NULL, host_id = NULL, consecutive_failed_checks = 0
+			WHERE id IN (
+				SELECT id FROM sectors
+				WHERE id = ANY($1) AND contract_sectors_map_id = $2
+				FOR UPDATE SKIP LOCKED
+			)
+		`, ids, contractMapID)
+		if err != nil {
+			return fmt.Errorf("failed to update sectors table: %w", err)
+		}
+		pruned = res.RowsAffected()
+		if pruned == 0 {
 			return nil
-		}
-
-		s.log.Debug("pruning contract sectors map", zap.Uint64("maxBlocksSinceExpiry", maxBlocksSinceExpiry), zap.Int("toPrune", len(toPrune)))
-
-		updateBatch := &pgx.Batch{}
-		pruneBatch := &pgx.Batch{}
-		for _, id := range toPrune {
-			updateBatch.Queue(`
-				UPDATE sectors s
-				SET contract_sectors_map_id = NULL, host_id = NULL, consecutive_failed_checks = 0
-				WHERE s.contract_sectors_map_id = $1
-			`, id)
-
-			// prune the rows
-			pruneBatch.Queue(`
-				DELETE FROM contract_sectors_map csm
-				WHERE csm.id = $1
-			`, id)
 		}
 
 		// the sectors go straight from pinned to unpinnable, so neither the
 		// global nor the per-host unpinned counters are affected. They are also
 		// not counted as lost since the data wasn't lost by a host but by the
 		// contract expiring, and it can still be restored by a migration.
-		var totalUnpinnable int64
-		res := tx.SendBatch(ctx, updateBatch)
-		for range toPrune {
-			ct, err := res.Exec()
-			if err != nil {
-				res.Close()
-				return fmt.Errorf("failed to update sectors table: %w", err)
-			}
-			totalUnpinnable += ct.RowsAffected()
-		}
-		if err := res.Close(); err != nil {
-			return err
-		} else if err := incrementNumPinnedSectors(ctx, tx, -totalUnpinnable); err != nil {
+		if err := incrementNumPinnedSectors(ctx, tx, -pruned); err != nil {
 			return fmt.Errorf("failed to update number of pinned sectors: %w", err)
-		} else if err := incrementNumUnpinnableSectors(ctx, tx, totalUnpinnable); err != nil {
+		} else if err := incrementNumUnpinnableSectors(ctx, tx, pruned); err != nil {
 			return fmt.Errorf("failed to update number of unpinnable sectors: %w", err)
-		}
-
-		if err := tx.SendBatch(ctx, pruneBatch).Close(); err != nil {
-			return fmt.Errorf("failed to prune contract_sectors_map: %w", err)
 		}
 		return nil
 	})
+	return
 }
 
 func (tx *updateTx) ContractElements() ([]types.V2FileContractElement, error) {
@@ -843,6 +949,9 @@ func (s *Store) DeleteContract(contractID types.FileContractID) error {
 			return fmt.Errorf("failed to get contract sectors map ID: %w", err)
 		}
 
+		if _, err := tx.Exec(ctx, sqlSkipSectorTrash); err != nil {
+			return err
+		}
 		// unpin all sectors by setting contract_sectors_map_id to NULL and
 		// updating uploaded_at to prevent MarkSectorsUnpinnable from immediately
 		// marking them as unpinnable
@@ -911,6 +1020,102 @@ func (tx *updateTx) UpdateContractRenewedTo(contractID types.FileContractID, ren
 	return nil
 }
 
+// ContractSectorTrash returns up to limit of the contract's oldest trashed
+// roots with IDs up to maxID, mapped to their IDs. Roots unpinned on the
+// contract's host are skipped.
+func (s *Store) ContractSectorTrash(contractID types.FileContractID, maxID int64, limit int) (map[types.Hash256]int64, error) {
+	trash := make(map[types.Hash256]int64)
+	err := s.transaction(func(ctx context.Context, tx *txn) error {
+		clear(trash) // reset on retry
+
+		rows, err := tx.Query(ctx, `SELECT t.sector_root, t.id FROM sector_trash t
+			JOIN contract_sectors_map csm ON csm.id = t.contract_sectors_map_id
+			JOIN contracts c ON c.contract_id = csm.contract_id
+			WHERE csm.contract_id = $1 AND t.id <= $2 AND NOT EXISTS (
+				SELECT 1 FROM sectors s
+				WHERE s.sector_root = t.sector_root AND s.contract_sectors_map_id IS NULL AND s.host_id = c.host_id
+			)
+			ORDER BY t.id
+			LIMIT $3`, sqlHash256(contractID), maxID, limit)
+		if err != nil {
+			return err
+		}
+		defer rows.Close()
+
+		for rows.Next() {
+			var root types.Hash256
+			var id int64
+			if err := rows.Scan((*sqlHash256)(&root), &id); err != nil {
+				return err
+			}
+			trash[root] = id
+		}
+		return rows.Err()
+	})
+	return trash, err
+}
+
+// DeleteSectorTrash deletes the given trash entries of the contract, except
+// roots unpinned on the contract's host.
+func (s *Store) DeleteSectorTrash(contractID types.FileContractID, ids []int64) error {
+	return s.transaction(func(ctx context.Context, tx *txn) error {
+		_, err := tx.Exec(ctx, `DELETE FROM sector_trash t
+			USING contract_sectors_map csm, contracts c
+			WHERE csm.id = t.contract_sectors_map_id AND c.contract_id = csm.contract_id
+				AND csm.contract_id = $1 AND t.id = ANY($2) AND NOT EXISTS (
+					SELECT 1 FROM sectors s
+					WHERE s.sector_root = t.sector_root AND s.contract_sectors_map_id IS NULL AND s.host_id = c.host_id
+				)`, sqlHash256(contractID), ids)
+		return err
+	})
+}
+
+// AddSectorTrash adds the roots that aren't pinned to the contract to its
+// sector trash.
+func (s *Store) AddSectorTrash(contractID types.FileContractID, roots []types.Hash256) error {
+	if len(roots) == 0 {
+		return nil
+	}
+
+	sqlRoots := make([]sqlHash256, len(roots))
+	for i, root := range roots {
+		sqlRoots[i] = sqlHash256(root)
+	}
+
+	return s.transaction(func(ctx context.Context, tx *txn) error {
+		_, err := tx.Exec(ctx, `INSERT INTO sector_trash (contract_sectors_map_id, sector_root)
+			SELECT DISTINCT csm.id, root FROM contract_sectors_map csm, unnest($2::bytea[]) AS root
+			WHERE csm.contract_id = $1 AND NOT EXISTS (
+				SELECT 1 FROM sectors WHERE sector_root = root AND contract_sectors_map_id = csm.id
+			)
+			ON CONFLICT (contract_sectors_map_id, sector_root) DO UPDATE SET id = EXCLUDED.id`, sqlHash256(contractID), sqlRoots)
+		return err
+	})
+}
+
+// PruneBackfillEnd returns the exclusive end of the contract's roots that
+// still need a backfill check, or 0 if there are none.
+func (s *Store) PruneBackfillEnd(contractID types.FileContractID) (uint64, error) {
+	var end int64
+	err := s.transaction(func(ctx context.Context, tx *txn) error {
+		err := tx.QueryRow(ctx, `SELECT prune_backfill_end FROM contract_sectors_map WHERE contract_id = $1`, sqlHash256(contractID)).Scan(&end)
+		if errors.Is(err, sql.ErrNoRows) {
+			end = 0
+			return nil
+		}
+		return err
+	})
+	return uint64(end), err
+}
+
+// UpdatePruneBackfillEnd lowers the contract's prune backfill end.
+func (s *Store) UpdatePruneBackfillEnd(contractID types.FileContractID, end uint64) error {
+	return s.transaction(func(ctx context.Context, tx *txn) error {
+		_, err := tx.Exec(ctx, `UPDATE contract_sectors_map SET prune_backfill_end = LEAST(prune_backfill_end, $2) WHERE contract_id = $1`, sqlHash256(contractID), int64(end))
+		return err
+	})
+}
+
 // PrunableContractRoots diffs the given roots with the roots in the database
 // and returns the roots that can be pruned.
 func (s *Store) PrunableContractRoots(contractID types.FileContractID, roots []types.Hash256) ([]types.Hash256, error) {
@@ -923,28 +1128,21 @@ func (s *Store) PrunableContractRoots(contractID types.FileContractID, roots []t
 	if err := s.transaction(func(ctx context.Context, tx *txn) error {
 		prunable = prunable[:0] // reuse same slice if transaction retries
 
-		var wantedCSMID *int64
-		err := tx.QueryRow(ctx, `SELECT id FROM contract_sectors_map WHERE contract_id = $1`, sqlHash256(contractID)).Scan(&wantedCSMID)
-		if err != nil {
-			return fmt.Errorf("failed to fetch contract sectors map ID: %w", err)
-		}
-
-		var wantedHostID int64
-		err = tx.QueryRow(ctx, `
-			SELECT host_id FROM contracts WHERE contract_id = $1
-		`, sqlHash256(contractID)).Scan(&wantedHostID)
+		var wantedHostID, wantedCSMID int64
+		err := tx.QueryRow(ctx, `
+			SELECT c.host_id, csm.id
+			FROM contract_sectors_map csm
+			INNER JOIN contracts c ON c.contract_id = csm.contract_id
+			WHERE csm.contract_id = $1
+		`, sqlHash256(contractID)).Scan(&wantedHostID, &wantedCSMID)
 		if errors.Is(err, sql.ErrNoRows) {
 			return fmt.Errorf("contract %q: %w", contractID, contracts.ErrNotFound)
 		} else if err != nil {
-			return fmt.Errorf("failed to fetch contract host ID: %w", err)
+			return fmt.Errorf("failed to fetch contract host and sectors map ID: %w", err)
 		}
 
-		rows, err := tx.Query(ctx, `
-			SELECT s.sector_root
-			FROM sectors s
-			WHERE s.sector_root = ANY($1)
-			AND (s.contract_sectors_map_id = $2 OR (s.host_id = $3 AND s.contract_sectors_map_id IS NULL))
-       `, sqlRoots, wantedCSMID, wantedHostID)
+		// filter in Go so the planner can only use the sector_root index
+		rows, err := tx.Query(ctx, `SELECT sector_root, contract_sectors_map_id, host_id FROM sectors WHERE sector_root = ANY($1)`, sqlRoots)
 		if err != nil {
 			return fmt.Errorf("failed to fetch prunable contract roots: %w", err)
 		}
@@ -953,10 +1151,15 @@ func (s *Store) PrunableContractRoots(contractID types.FileContractID, roots []t
 		lookup := make(map[sqlHash256]struct{})
 		for rows.Next() {
 			var root sqlHash256
-			if err := rows.Scan(&root); err != nil {
+			var csmID, hostID *int64
+			if err := rows.Scan(&root, &csmID, &hostID); err != nil {
 				return fmt.Errorf("failed to scan root: %w", err)
 			}
-			lookup[root] = struct{}{}
+			pinnedToContract := csmID != nil && *csmID == wantedCSMID
+			unpinnedOnHost := csmID == nil && hostID != nil && *hostID == wantedHostID
+			if pinnedToContract || unpinnedOnHost {
+				lookup[root] = struct{}{}
+			}
 		}
 		if err := rows.Err(); err != nil {
 			return fmt.Errorf("failed to iterate over rows: %w", err)

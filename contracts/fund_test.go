@@ -2,11 +2,13 @@ package contracts_test
 
 import (
 	"context"
+	"errors"
 	"slices"
 	"sync"
 	"testing"
 	"time"
 
+	proto "go.sia.tech/core/rhp/v4"
 	"go.sia.tech/core/types"
 	rhp "go.sia.tech/coreutils/rhp/v4"
 	"go.sia.tech/indexd/accounts"
@@ -36,6 +38,7 @@ type accountsManagerMock struct {
 	accountsToFund     []accounts.HostAccount
 	poolsToFund        []accounts.HostPool
 	quotaInfos         []accounts.QuotaFundInfo
+	poolInfos          []accounts.QuotaFundInfo
 	sharingAttachments []accounts.PendingAttachment
 	markedSharing      map[[2]types.PublicKey]bool // (host, pool) keys whose sharing account has been attached
 }
@@ -126,7 +129,9 @@ func (am *accountsManagerMock) MarkSharingPoolsAttached(hk types.PublicKey, atta
 }
 
 func (am *accountsManagerMock) PoolFundingInfo(_ time.Time) ([]accounts.QuotaFundInfo, error) {
-	return nil, nil
+	am.mu.Lock()
+	defer am.mu.Unlock()
+	return slices.Clone(am.poolInfos), nil
 }
 
 func (am *accountsManagerMock) PoolsForFunding(_ types.PublicKey, _ string, _ time.Time, _ int) ([]accounts.HostPool, error) {
@@ -155,7 +160,7 @@ func (f *accountFunderMock) AttachPools(_ context.Context, _ types.PublicKey, in
 	return nil
 }
 
-func (f *accountFunderMock) FundAccounts(ctx context.Context, host hosts.Host, contractIDs []types.FileContractID, accs []accounts.HostAccount, target types.Currency, log *zap.Logger) (funded int, drained int, err error) {
+func (f *accountFunderMock) FundAccounts(ctx context.Context, host hosts.Host, contractIDs []types.FileContractID, accs []accounts.HostAccount, target types.Currency, log *zap.Logger) (contracts.FundResult, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	accsCopy := make([]accounts.HostAccount, len(accs))
@@ -166,10 +171,10 @@ func (f *accountFunderMock) FundAccounts(ctx context.Context, host hosts.Host, c
 		accounts:    accsCopy,
 		target:      target,
 	})
-	return len(accs), 0, nil
+	return contracts.FundResult{Funded: len(accs)}, nil
 }
 
-func (f *accountFunderMock) FundPools(_ context.Context, host hosts.Host, contractIDs []types.FileContractID, pools []accounts.HostPool, target types.Currency, _ *zap.Logger) (funded int, drained int, err error) {
+func (f *accountFunderMock) FundPools(_ context.Context, host hosts.Host, contractIDs []types.FileContractID, pools []accounts.HostPool, target types.Currency, _ *zap.Logger) (contracts.FundResult, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	poolsCopy := make([]accounts.HostPool, len(pools))
@@ -180,7 +185,7 @@ func (f *accountFunderMock) FundPools(_ context.Context, host hosts.Host, contra
 		pools:       poolsCopy,
 		target:      target,
 	})
-	return len(pools), 0, nil
+	return contracts.FundResult{Funded: len(pools)}, nil
 }
 
 func TestPerformAccountFunding(t *testing.T) {
@@ -226,6 +231,11 @@ func TestPerformAccountFunding(t *testing.T) {
 	c2 := store.addTestContract(t, hk1, true, types.FileContractID{2})
 	store.setContractRemainingAllowance(t, c1, types.Siacoins(1))
 	store.setContractRemainingAllowance(t, c2, types.Siacoins(2))
+
+	// add a full contract to h1, should not be used for funding
+	full := store.addTestContract(t, hk1, true, types.FileContractID{7})
+	store.setContractRemainingAllowance(t, full, types.Siacoins(3))
+	store.setContractSize(t, full, contracts.MaxContractSize)
 
 	// add h2 with one contract
 	hk2 := types.PublicKey{2}
@@ -304,6 +314,8 @@ func TestPerformAccountFunding(t *testing.T) {
 	}
 	if call1.host.PublicKey != hk1 {
 		t.Fatal("unexpected host key")
+	} else if len(call1.contractIDs) != 2 {
+		t.Fatalf("expected 2 contracts, got %d", len(call1.contractIDs))
 	} else if call1.contractIDs[0] != (types.FileContractID{2}) {
 		t.Fatal("unexpected contract ID")
 	} else if call1.contractIDs[1] != (types.FileContractID{1}) {
@@ -542,5 +554,318 @@ func TestPerformPoolFundingFullStorage(t *testing.T) {
 		t.Fatal("expected full storage pool call")
 	} else if !fullStorageCall.target.Equals(readTarget) {
 		t.Fatalf("full storage target mismatch: got %v, want %v", fullStorageCall.target, readTarget)
+	}
+}
+
+// stuckFunderMock simulates a funder that either funds everything while the
+// context expires, or an unreachable host that never funds anything.
+type stuckFunderMock struct {
+	accountFunderMock
+	fail   bool
+	cancel context.CancelFunc
+	n      int
+}
+
+func (f *stuckFunderMock) fund(n int) int {
+	f.n++
+	if f.cancel != nil {
+		f.cancel()
+	}
+	if f.fail {
+		return 0
+	}
+	return n
+}
+
+func (f *stuckFunderMock) FundAccounts(_ context.Context, _ hosts.Host, _ []types.FileContractID, accs []accounts.HostAccount, _ types.Currency, _ *zap.Logger) (contracts.FundResult, error) {
+	return contracts.FundResult{Funded: f.fund(len(accs))}, nil
+}
+
+func (f *stuckFunderMock) FundPools(_ context.Context, _ hosts.Host, _ []types.FileContractID, pools []accounts.HostPool, _ types.Currency, _ *zap.Logger) (contracts.FundResult, error) {
+	return contracts.FundResult{Funded: f.fund(len(pools))}, nil
+}
+
+// fundKinds funds either accounts or pools on a good host with a protocol
+// version that supports them.
+var fundKinds = []struct {
+	name string
+	fund func(ctx context.Context, cm *contracts.ContractManager, contractIDs []types.FileContractID) error
+}{
+	{"accounts", func(ctx context.Context, cm *contracts.ContractManager, contractIDs []types.FileContractID) error {
+		h := hosts.Host{PublicKey: types.PublicKey{1}, Usability: hosts.GoodUsability, Settings: goodSettings}
+		h.Settings.ProtocolVersion = rhp.ProtocolVersion502
+		return cm.FundAccounts(ctx, h, contractIDs, []accounts.Quota{{Key: "default", FundTargetBytes: testFundTargetBytes}}, zap.NewNop())
+	}},
+	{"pools", func(ctx context.Context, cm *contracts.ContractManager, contractIDs []types.FileContractID) error {
+		h := hosts.Host{PublicKey: types.PublicKey{1}, Usability: hosts.GoodUsability, Settings: goodSettings}
+		h.Settings.ProtocolVersion = rhp.ProtocolVersion510
+		return cm.FundPools(ctx, h, contractIDs, []accounts.Quota{{Key: "default", FundTargetBytes: testFundTargetBytes}}, zap.NewNop())
+	}},
+}
+
+// TestFundingLoopTerminates is a regression test for the funding loops
+// spinning forever when there is always a full batch to fund.
+func TestFundingLoopTerminates(t *testing.T) {
+	amMock := newAccountsManagerMock()
+	amMock.accountsToFund = make([]accounts.HostAccount, accounts.AccountFundBatch)
+	for i := range amMock.accountsToFund {
+		amMock.accountsToFund[i].AccountKey = proto.Account(types.GeneratePrivateKey().PublicKey())
+	}
+	amMock.poolsToFund = make([]accounts.HostPool, proto.MaxAccountBatchSize)
+	for i := range amMock.poolsToFund {
+		amMock.poolsToFund[i].PoolKey = types.GeneratePrivateKey()
+	}
+	funder := &stuckFunderMock{}
+	store := newTestStore(t)
+	cm := contracts.NewTestContractManager(types.PublicKey{}, amMock, funder, nil, store, nil, nil, nil, contracts.NewContractLocker(), newHostManagerMock(store), nil, nil)
+
+	contractIDs := []types.FileContractID{{1}}
+	for _, kind := range fundKinds {
+		t.Run(kind.name, func(t *testing.T) {
+			// an already cancelled context should not fund anything
+			ctx, cancel := context.WithCancel(context.Background())
+			cancel()
+			*funder = stuckFunderMock{cancel: cancel}
+			if err := kind.fund(ctx, cm, contractIDs); !errors.Is(err, context.Canceled) {
+				t.Fatalf("expected context.Canceled, got %v", err)
+			} else if funder.n != 0 {
+				t.Fatalf("expected no funding attempts, got %d", funder.n)
+			}
+
+			// a context cancelled mid-funding should stop after the current batch
+			ctx, cancel = context.WithCancel(context.Background())
+			defer cancel()
+			*funder = stuckFunderMock{cancel: cancel}
+			if err := kind.fund(ctx, cm, contractIDs); !errors.Is(err, context.Canceled) {
+				t.Fatalf("expected context.Canceled, got %v", err)
+			} else if funder.n != 1 {
+				t.Fatalf("expected 1 funding attempt, got %d", funder.n)
+			}
+
+			// an unreachable host should be skipped after the first batch
+			*funder = stuckFunderMock{fail: true}
+			if err := kind.fund(context.Background(), cm, contractIDs); err != nil {
+				t.Fatal(err)
+			} else if funder.n != 1 {
+				t.Fatalf("expected 1 funding attempt, got %d", funder.n)
+			}
+		})
+	}
+}
+
+// nextFundMock only returns accounts and pools that are due for funding. It
+// records the next fund time and failed funds of every update.
+type nextFundMock struct {
+	*accountsManagerMock
+	nextFund    map[types.PublicKey]time.Time
+	failedFunds map[types.PublicKey]int
+}
+
+func newNextFundMock() *nextFundMock {
+	return &nextFundMock{
+		accountsManagerMock: newAccountsManagerMock(),
+		nextFund:            make(map[types.PublicKey]time.Time),
+		failedFunds:         make(map[types.PublicKey]int),
+	}
+}
+
+func (m *nextFundMock) AccountsForFunding(_ types.PublicKey, _ string, _ time.Time, limit int) (due []accounts.HostAccount, _ error) {
+	for _, acc := range m.accountsToFund {
+		if len(due) < limit && !m.nextFund[types.PublicKey(acc.AccountKey)].After(time.Now()) {
+			due = append(due, acc)
+		}
+	}
+	return
+}
+
+func (m *nextFundMock) UpdateHostAccounts(accs []accounts.HostAccount) error {
+	for _, acc := range accs {
+		m.nextFund[types.PublicKey(acc.AccountKey)] = acc.NextFund
+		m.failedFunds[types.PublicKey(acc.AccountKey)] = acc.ConsecutiveFailedFunds
+	}
+	return nil
+}
+
+func (m *nextFundMock) PoolsForFunding(_ types.PublicKey, _ string, _ time.Time, limit int) (due []accounts.HostPool, _ error) {
+	for _, pool := range m.poolsToFund {
+		if len(due) < limit && !m.nextFund[pool.PoolKey.PublicKey()].After(time.Now()) {
+			due = append(due, pool)
+		}
+	}
+	return
+}
+
+func (m *nextFundMock) UpdateHostPools(pools []accounts.HostPool) error {
+	for _, pool := range pools {
+		m.nextFund[pool.PoolKey.PublicKey()] = pool.NextFund
+		m.failedFunds[pool.PoolKey.PublicKey()] = pool.ConsecutiveFailedFunds
+	}
+	return nil
+}
+
+// TestFundingZeroReadTarget asserts that full storage accounts and pools on a
+// host with free egress don't block the upload accounts and pools behind them.
+func TestFundingZeroReadTarget(t *testing.T) {
+	am := newNextFundMock()
+	for range accounts.AccountFundBatch {
+		am.accountsToFund = append(am.accountsToFund, accounts.HostAccount{AccountKey: proto.Account(types.GeneratePrivateKey().PublicKey()), FullStorage: true})
+		am.poolsToFund = append(am.poolsToFund, accounts.HostPool{PoolKey: types.GeneratePrivateKey(), FullStorage: true})
+	}
+	uploadAcc := accounts.HostAccount{AccountKey: proto.Account(types.GeneratePrivateKey().PublicKey())}
+	uploadPool := accounts.HostPool{PoolKey: types.GeneratePrivateKey()}
+	am.accountsToFund = append(am.accountsToFund, uploadAcc)
+	am.poolsToFund = append(am.poolsToFund, uploadPool)
+
+	funder := &accountFunderMock{}
+	store := newTestStore(t)
+	cm := contracts.NewTestContractManager(types.PublicKey{}, am, funder, nil, store, nil, nil, nil, contracts.NewContractLocker(), newHostManagerMock(store), nil, nil)
+
+	settings := goodSettings
+	settings.Prices.EgressPrice = types.ZeroCurrency
+	h := hosts.Host{PublicKey: types.PublicKey{1}, Usability: hosts.GoodUsability, Settings: settings}
+	if accounts.HostFundTarget(h, testFundTargetBytes).IsZero() {
+		t.Fatal("fund target should not be zero")
+	} else if !accounts.HostReadFundTarget(h, testFundTargetBytes).IsZero() {
+		t.Fatal("read fund target should be zero")
+	}
+
+	quotas := []accounts.Quota{{Key: "default", FundTargetBytes: testFundTargetBytes}}
+	contractIDs := []types.FileContractID{{1}}
+
+	h.Settings.ProtocolVersion = rhp.ProtocolVersion502
+	if err := cm.FundAccounts(context.Background(), h, contractIDs, quotas, zap.NewNop()); err != nil {
+		t.Fatal(err)
+	} else if len(funder.calls) != 1 || len(funder.calls[0].accounts) != 1 || funder.calls[0].accounts[0].AccountKey != uploadAcc.AccountKey {
+		t.Fatalf("expected only the upload account to be funded, got %d calls", len(funder.calls))
+	}
+
+	h.Settings.ProtocolVersion = rhp.ProtocolVersion510
+	if err := cm.FundPools(context.Background(), h, contractIDs, quotas, zap.NewNop()); err != nil {
+		t.Fatal(err)
+	} else if len(funder.poolCalls) != 1 || len(funder.poolCalls[0].pools) != 1 || funder.poolCalls[0].pools[0].PoolKey.PublicKey() != uploadPool.PoolKey.PublicKey() {
+		t.Fatalf("expected only the upload pool to be funded, got %d calls", len(funder.poolCalls))
+	}
+
+	// the skipped accounts and pools are pushed back without counting a failure
+	for _, acc := range am.accountsToFund[:accounts.AccountFundBatch] {
+		if !am.nextFund[types.PublicKey(acc.AccountKey)].After(time.Now()) {
+			t.Fatal("expected skipped account to be pushed back")
+		}
+	}
+	for _, pool := range am.poolsToFund[:accounts.AccountFundBatch] {
+		if !am.nextFund[pool.PoolKey.PublicKey()].After(time.Now()) {
+			t.Fatal("expected skipped pool to be pushed back")
+		}
+	}
+}
+
+// lockedFunderMock simulates a funder that skips locked contracts. It returns
+// the given results in order and records the contract IDs of every call.
+type lockedFunderMock struct {
+	accountFunderMock
+	results     []contracts.FundResult
+	contractIDs [][]types.FileContractID
+}
+
+func (f *lockedFunderMock) next(contractIDs []types.FileContractID) contracts.FundResult {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if len(f.results) == 0 {
+		panic("unexpected funding call")
+	}
+	f.contractIDs = append(f.contractIDs, slices.Clone(contractIDs))
+	res := f.results[0]
+	f.results = f.results[1:]
+	return res
+}
+
+func (f *lockedFunderMock) FundAccounts(_ context.Context, _ hosts.Host, contractIDs []types.FileContractID, _ []accounts.HostAccount, _ types.Currency, _ *zap.Logger) (contracts.FundResult, error) {
+	return f.next(contractIDs), nil
+}
+
+func (f *lockedFunderMock) FundPools(_ context.Context, _ hosts.Host, contractIDs []types.FileContractID, _ []accounts.HostPool, _ types.Currency, _ *zap.Logger) (contracts.FundResult, error) {
+	return f.next(contractIDs), nil
+}
+
+// TestFundingLockedContracts asserts that accounts and pools that were left
+// unfunded because of locked contracts are pushed back without counting a
+// failure, unless replenishing also failed on another contract. Those left
+// unfunded for any other reason do count one. It is also a regression test for
+// a locked contract being dropped from the contract IDs in place of a drained
+// one.
+func TestFundingLockedContracts(t *testing.T) {
+	for _, kind := range fundKinds {
+		t.Run(kind.name, func(t *testing.T) {
+			// fill full batches so the rest is fetched again
+			newMock := func(n int) *nextFundMock {
+				am := newNextFundMock()
+				for range n {
+					am.accountsToFund = append(am.accountsToFund, accounts.HostAccount{AccountKey: proto.Account(types.GeneratePrivateKey().PublicKey())})
+					am.poolsToFund = append(am.poolsToFund, accounts.HostPool{PoolKey: types.GeneratePrivateKey()})
+				}
+				return am
+			}
+			contractIDs := []types.FileContractID{{1}, {2}, {3}}
+
+			// contract 1 is locked and contract 2 funds a single account or
+			// pool before it is drained, which leaves only contract 3 for the
+			// second batch, which is locked as well
+			am := newMock(2 * accounts.AccountFundBatch)
+			funder := &lockedFunderMock{results: []contracts.FundResult{
+				{Funded: 1, Drained: []types.FileContractID{{2}}, Locked: []types.FileContractID{{1}}},
+				{Locked: []types.FileContractID{{3}}},
+			}}
+			cm := contracts.NewTestContractManager(types.PublicKey{}, am, funder, nil, nil, nil, nil, nil, contracts.NewContractLocker(), nil, nil, nil)
+			if err := kind.fund(context.Background(), cm, contractIDs); err != nil {
+				t.Fatal(err)
+			}
+
+			// assert the drained and locked contracts were removed and the
+			// caller's contract IDs were not modified
+			if len(funder.contractIDs) != 2 {
+				t.Fatalf("expected 2 funding calls, got %d", len(funder.contractIDs))
+			} else if !slices.Equal(funder.contractIDs[1], []types.FileContractID{{3}}) {
+				t.Fatalf("expected only contract 3 to be left, got %v", funder.contractIDs[1])
+			} else if !slices.Equal(contractIDs, []types.FileContractID{{1}, {2}, {3}}) {
+				t.Fatalf("expected contract IDs to be unmodified, got %v", contractIDs)
+			}
+
+			// assert every account or pool was pushed back without counting a
+			// failure
+			if len(am.failedFunds) != 2*accounts.AccountFundBatch {
+				t.Fatalf("expected %d updates, got %d", 2*accounts.AccountFundBatch, len(am.failedFunds))
+			}
+			for key, failedFunds := range am.failedFunds {
+				if failedFunds != 0 {
+					t.Fatalf("expected no failed funds, got %d", failedFunds)
+				} else if !am.nextFund[key].After(time.Now()) {
+					t.Fatal("expected next fund to be pushed back")
+				}
+			}
+
+			// without locked contracts, or with locked contracts and a
+			// replenish failure, the unfunded accounts or pools count a
+			// failure
+			for _, res := range []contracts.FundResult{
+				{Funded: 1},
+				{Funded: 1, Locked: []types.FileContractID{{1}}, ReplenishFailed: true},
+			} {
+				am := newMock(accounts.AccountFundBatch)
+				funder := &lockedFunderMock{results: []contracts.FundResult{res}}
+				cm := contracts.NewTestContractManager(types.PublicKey{}, am, funder, nil, nil, nil, nil, nil, contracts.NewContractLocker(), nil, nil, nil)
+				if err := kind.fund(context.Background(), cm, contractIDs); err != nil {
+					t.Fatal(err)
+				} else if len(am.failedFunds) != accounts.AccountFundBatch {
+					t.Fatalf("expected %d updates, got %d", accounts.AccountFundBatch, len(am.failedFunds))
+				}
+				var penalized int
+				for _, failedFunds := range am.failedFunds {
+					penalized += failedFunds
+				}
+				if penalized != accounts.AccountFundBatch-1 {
+					t.Fatalf("expected %d failed funds, got %d", accounts.AccountFundBatch-1, penalized)
+				}
+			}
+		})
 	}
 }

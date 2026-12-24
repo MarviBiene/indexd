@@ -2,6 +2,7 @@ package postgres
 
 import (
 	"bytes"
+	"context"
 	"errors"
 	"fmt"
 	"math"
@@ -11,12 +12,79 @@ import (
 	"testing"
 	"time"
 
+	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgxpool"
 	proto "go.sia.tech/core/rhp/v4"
 	"go.sia.tech/core/types"
 	"go.sia.tech/indexd/slabs"
+	"go.sia.tech/indexd/spaces"
 	"go.uber.org/zap"
 	"lukechampine.com/frand"
 )
+
+type beforeQuery func(string)
+
+func (f beforeQuery) TraceQueryStart(ctx context.Context, _ *pgx.Conn, data pgx.TraceQueryStartData) context.Context {
+	f(data.SQL)
+	return ctx
+}
+
+func (beforeQuery) TraceQueryEnd(context.Context, *pgx.Conn, pgx.TraceQueryEndData) {}
+
+func TestListObjectsDuringDelete(t *testing.T) {
+	store := initPostgres(t, zap.NewNop())
+	account := proto.Account{1}
+	store.addTestAccount(t, types.PublicKey(account))
+	host := store.addTestHost(t)
+	store.addTestContract(t, host)
+	slab := newTestSlab(host)
+	id := store.pinTestSlabs(t, account, slab)[0]
+	first := store.pinRandomObject(t, account, []slabs.SlabSlice{slab.Slice(0, 100)})
+	second := store.pinRandomObject(t, account, []slabs.SlabSlice{slab.Slice(100, 100)})
+	if err := store.MarkSlabUnrecoverable(id, "shard root mismatch"); err != nil {
+		t.Fatal(err)
+	}
+	store.publishEvents(t)
+
+	// delete the object after the listing loads it and before it reads the flag
+	target := first.ID()
+	cfg := store.pool.Config()
+	cfg.ConnConfig.Tracer = beforeQuery(func(query string) {
+		if query == sqlUnrecoverableObjects {
+			if err := store.DeleteObject(account, target); err != nil {
+				t.Fatal(err)
+			}
+		}
+	})
+	pool, err := pgxpool.NewWithConfig(t.Context(), cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer pool.Close()
+	reader := &Store{pool: pool, log: store.log}
+
+	events, err := reader.ListObjects(account, slabs.Cursor{}, 10)
+	if err != nil {
+		t.Fatal(err)
+	} else if len(events) != 2 {
+		t.Fatal("unexpected", len(events))
+	}
+	for _, event := range events {
+		if event.Deleted || event.Object == nil || !event.Unrecoverable {
+			t.Fatal("unexpected", event)
+		}
+	}
+
+	target = second.ID()
+	metadata, err := reader.ListObjectsWithoutSlabs(account, slabs.Cursor{}, 10)
+	if err != nil {
+		t.Fatal(err)
+	} else if len(metadata) != 1 {
+		t.Fatal("unexpected", len(metadata))
+	} else if e := metadata[0]; e.Key != target || e.Deleted || e.Object == nil || !e.Unrecoverable {
+		t.Fatal("unexpected", e)
+	}
+}
 
 // assertPinnedSlabs asserts the account pins exactly the expected slabs,
 // ignoring order.
@@ -79,6 +147,15 @@ func (s *Store) pinRandomObject(t testing.TB, acc proto.Account, ss []slabs.Slab
 		MetadataSignature:    (types.Signature)(frand.Bytes(64)),
 	}
 	if err := s.PinObject(acc, obj.PinRequest()); err != nil {
+		t.Fatal(err)
+	}
+	return obj
+}
+
+func (s *Store) pinRandomSpaceObject(t testing.TB, acc proto.Account, space types.PublicKey, ss []slabs.SlabSlice) slabs.SealedObject {
+	t.Helper()
+	obj := s.pinRandomObject(t, acc, ss)
+	if err := s.PinSpaceObject(acc, space, obj.PinRequest()); err != nil {
 		t.Fatal(err)
 	}
 	return obj
@@ -161,6 +238,69 @@ func TestObject(t *testing.T) {
 		t.Fatal(err)
 	} else if !reflect.DeepEqual(expectedShared, gotShared) {
 		t.Fatal("shared objects not equal", expectedShared, gotShared)
+	}
+}
+
+// TestObjectSize asserts every object read reports the sum of the object's
+// slab slice lengths, including listings without slabs, which read the size
+// stored when the object was pinned.
+func TestObjectSize(t *testing.T) {
+	store := initPostgres(t, zap.NewNop())
+	acc := proto.Account{1}
+	store.addTestAccount(t, types.PublicKey(acc))
+	hk := store.addTestHost(t)
+	store.addTestContract(t, hk)
+	params := newTestPinParams(2, hk)
+	store.pinTestSlabs(t, acc, params...)
+
+	// a slab referenced by more than one slice counts once per slice
+	obj := store.pinRandomObject(t, acc, []slabs.SlabSlice{
+		params[0].Slice(0, 100),
+		params[1].Slice(10, 50),
+		params[0].Slice(100, 25),
+	})
+	const size = 175
+
+	store.publishEvents(t)
+	sharingKey := store.addTestSharingKey(t, acc, "size")
+	attachTestObject(t, store, acc, sharingKey, obj.ID())
+
+	var stored uint64
+	if err := store.pool.QueryRow(t.Context(), `SELECT size FROM objects WHERE object_key = $1`, sqlHash256(obj.ID())).Scan(&stored); err != nil {
+		t.Fatal(err)
+	} else if stored != size {
+		t.Fatalf("expected stored size %d, got %d", size, stored)
+	}
+
+	if got, err := store.Object(acc, obj.ID()); err != nil {
+		t.Fatal(err)
+	} else if got.Size() != size {
+		t.Fatalf("expected object size %d, got %d", size, got.Size())
+	}
+	if events, err := store.ListObjects(acc, slabs.Cursor{}, 10); err != nil {
+		t.Fatal(err)
+	} else if len(events) != 1 || events[0].Object == nil || events[0].Object.Size() != size {
+		t.Fatalf("expected one listed object of size %d, got %+v", size, events)
+	}
+	if events, err := store.ListObjectsWithoutSlabs(acc, slabs.Cursor{}, 10); err != nil {
+		t.Fatal(err)
+	} else if len(events) != 1 || events[0].Object == nil || events[0].Object.Size != size {
+		t.Fatalf("expected one listed object without slabs of size %d, got %+v", size, events)
+	}
+	if got, err := store.SharingKeyObject(sharingKey, obj.ID()); err != nil {
+		t.Fatal(err)
+	} else if got.Size() != size {
+		t.Fatalf("expected sharing key object size %d, got %d", size, got.Size())
+	}
+	if objects, err := store.SharedObjects(sharingKey, 0, 10); err != nil {
+		t.Fatal(err)
+	} else if len(objects) != 1 || objects[0].Size() != size {
+		t.Fatalf("expected one sharing key object of size %d, got %+v", size, objects)
+	}
+	if objects, err := store.SharedObjectsWithoutSlabs(sharingKey, 0, 10); err != nil {
+		t.Fatal(err)
+	} else if len(objects) != 1 || objects[0].Size != size {
+		t.Fatalf("expected one sharing key object without slabs of size %d, got %+v", size, objects)
 	}
 }
 
@@ -473,6 +613,143 @@ func TestListObjectsRegression(t *testing.T) {
 		if obj.Object.ID() != objectIDs[i] {
 			t.Fatalf("expected object ID %v, got %v", objectIDs[i], obj.Object.ID())
 		}
+	}
+}
+
+func TestListObjectsWithoutSlabs(t *testing.T) {
+	store := initPostgres(t, zap.NewNop())
+	acc := proto.Account{1}
+	store.addTestAccount(t, types.PublicKey(acc))
+	hk := store.addTestHost(t)
+	store.addTestContract(t, hk)
+
+	params := newTestPinParams(2, hk)
+	params[0].Version = 1
+	store.pinTestSlabs(t, acc, params...)
+	obj := store.pinRandomObject(t, acc, []slabs.SlabSlice{
+		params[0].Slice(10, 100),
+		params[1].Slice(20, 200),
+	})
+
+	store.publishEvents(t)
+
+	events, err := store.ListObjectsWithoutSlabs(acc, slabs.Cursor{}, 10)
+	if err != nil {
+		t.Fatal(err)
+	} else if len(events) != 1 {
+		t.Fatalf("expected 1 object event, got %d", len(events))
+	} else if events[0].Key != obj.ID() || events[0].Deleted || events[0].UpdatedAt.IsZero() {
+		t.Fatalf("unexpected event: %+v", events[0])
+	} else if events[0].Object == nil {
+		t.Fatal("expected an object without slabs")
+	}
+
+	withoutSlabs := events[0].Object
+	if withoutSlabs.UpdatedAt.IsZero() || withoutSlabs.CreatedAt.IsZero() {
+		t.Fatalf("expected the object's timestamps, got %+v", withoutSlabs)
+	} else if !bytes.Equal(withoutSlabs.EncryptedDataKey, obj.EncryptedDataKey) ||
+		!bytes.Equal(withoutSlabs.EncryptedMetadataKey, obj.EncryptedMetadataKey) ||
+		!bytes.Equal(withoutSlabs.EncryptedMetadata, obj.EncryptedMetadata) ||
+		withoutSlabs.DataSignature != obj.DataSignature || withoutSlabs.MetadataSignature != obj.MetadataSignature {
+		t.Fatal("expected the object without slabs to preserve keys, signatures, and metadata")
+	} else if withoutSlabs.Size != obj.Size() {
+		t.Fatalf("expected size %d, got %d", obj.Size(), withoutSlabs.Size)
+	}
+
+	if err := store.DeleteObject(acc, obj.ID()); err != nil {
+		t.Fatal(err)
+	}
+	store.publishEvents(t)
+
+	events, err = store.ListObjectsWithoutSlabs(acc, slabs.Cursor{}, 10)
+	if err != nil {
+		t.Fatal(err)
+	} else if len(events) != 1 || !events[0].Deleted || events[0].Object != nil {
+		t.Fatalf("expected a deletion event, got %+v", events)
+	}
+}
+
+func TestObjectSlabs(t *testing.T) {
+	store := initPostgres(t, zap.NewNop())
+	acc := proto.Account{1}
+	store.addTestAccount(t, types.PublicKey(acc))
+	other := proto.Account{2}
+	store.addTestAccount(t, types.PublicKey(other))
+	hk := store.addTestHost(t)
+	store.addTestContract(t, hk)
+
+	params := newTestPinParams(2, hk)
+	params[0].Version = 1
+	store.pinTestSlabs(t, acc, params...)
+
+	// the first slab is referenced twice in a row, which the cursor must
+	// distinguish by position rather than by slab ID
+	expected := []slabs.SlabSlice{
+		params[0].Slice(0, 10),
+		params[0].Slice(10, 20),
+		params[1].Slice(20, 30),
+	}
+	obj := store.pinRandomObject(t, acc, expected)
+
+	// signed URL reads use the same loader and must decorate every slice,
+	// including multiple slices of the same slab, with its sectors
+	if shared, err := store.SharedObject(obj.ID()); err != nil {
+		t.Fatal(err)
+	} else if !reflect.DeepEqual(shared.Slabs, expected) {
+		t.Fatalf("expected shared slabs %+v, got %+v", expected, shared.Slabs)
+	}
+
+	// the whole object in one page
+	page, err := store.ObjectSlabs(acc, obj.ID(), 0, 10)
+	if err != nil {
+		t.Fatal(err)
+	} else if !reflect.DeepEqual(page, expected) {
+		t.Fatalf("expected slabs %+v, got %+v", expected, page)
+	}
+
+	// page through the object, asserting the cursor picks up where the last
+	// page left off
+	var paged []slabs.SlabSlice
+	for {
+		page, err = store.ObjectSlabs(acc, obj.ID(), int64(len(paged)), 2)
+		if err != nil {
+			t.Fatal(err)
+		}
+		paged = append(paged, page...)
+		if len(page) < 2 {
+			break
+		}
+	}
+	if !reflect.DeepEqual(paged, expected) {
+		t.Fatalf("expected slabs %+v, got %+v", expected, paged)
+	}
+
+	// a cursor past the end returns nothing
+	if page, err := store.ObjectSlabs(acc, obj.ID(), int64(len(expected)), 10); err != nil {
+		t.Fatal(err)
+	} else if len(page) != 0 {
+		t.Fatalf("expected no slabs, got %+v", page)
+	}
+
+	// another account's object is not visible
+	if _, err := store.ObjectSlabs(other, obj.ID(), 0, 10); !errors.Is(err, slabs.ErrObjectNotFound) {
+		t.Fatalf("expected ErrObjectNotFound, got %v", err)
+	}
+
+	// dropping only the slab rows reproduces the torn view left by a concurrent
+	// delete, which must read as deleted rather than as an exhausted cursor
+	if _, err := store.pool.Exec(t.Context(),
+		`DELETE FROM object_slabs WHERE object_id = (SELECT id FROM objects WHERE object_key = $1)`,
+		sqlHash256(obj.ID())); err != nil {
+		t.Fatal(err)
+	} else if _, err := store.ObjectSlabs(acc, obj.ID(), 0, 10); !errors.Is(err, slabs.ErrObjectNotFound) {
+		t.Fatalf("expected ErrObjectNotFound, got %v", err)
+	}
+
+	if err := store.DeleteObject(acc, obj.ID()); err != nil {
+		t.Fatal(err)
+	} else if _, err := store.ObjectSlabs(acc, obj.ID(), 0, 10); !errors.Is(err, slabs.ErrObjectNotFound) {
+		t.Fatalf("expected ErrObjectNotFound, got %v", err)
 	}
 }
 
@@ -1106,6 +1383,243 @@ func TestObjectsForSlab(t *testing.T) {
 		t.Fatal(err)
 	} else if len(objects) != 0 {
 		t.Fatalf("expected 0 objects, got %d", len(objects))
+	}
+}
+
+// TestObjectAccounts asserts that ObjectAccounts returns every account that
+// pinned an object with the given key, along with its connect key, and that
+// blocking the object does not hide them.
+func TestObjectAccounts(t *testing.T) {
+	store := initPostgres(t, zap.NewNop())
+
+	// create 3 accounts, acc1 and acc3 share a connect key
+	ck1, _ := store.addTestAppConnectKey(t)
+	ck2, _ := store.addTestAppConnectKey(t)
+	acc1, acc2, acc3 := proto.Account{1}, proto.Account{2}, proto.Account{3}
+	connectKeys := map[proto.Account]string{
+		acc1: ck1,
+		acc2: ck2,
+		acc3: ck1,
+	}
+	for _, acc := range []proto.Account{acc1, acc2, acc3} {
+		store.addTestAccountForKey(t, connectKeys[acc], types.PublicKey(acc))
+	}
+
+	hk := store.addTestHost(t)
+	store.addTestContract(t, hk)
+
+	// create a shared slab pinned to acc1 and acc2
+	sharedSlab := slabs.SlabPinParams{
+		EncryptionKey: frand.Entropy256(),
+		MinShards:     1,
+		Sectors: []slabs.PinnedSector{{
+			Root:    frand.Entropy256(),
+			HostKey: hk,
+		}},
+	}
+	for _, acc := range []proto.Account{acc1, acc2} {
+		if _, err := store.PinSlabs(acc, time.Time{}, sharedSlab); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	// create a second slab only pinned to acc3
+	slab2 := slabs.SlabPinParams{
+		EncryptionKey: frand.Entropy256(),
+		MinShards:     1,
+		Sectors: []slabs.PinnedSector{{
+			Root:    frand.Entropy256(),
+			HostKey: hk,
+		}},
+	}
+	if _, err := store.PinSlabs(acc3, time.Time{}, slab2); err != nil {
+		t.Fatal(err)
+	}
+
+	// the object key is derived from its slabs, so pinning an object with
+	// the same slabs on acc1 and acc2 gives both the same key
+	obj1 := store.pinRandomObject(t, acc1, []slabs.SlabSlice{sharedSlab.Slice(0, 100)})
+	store.pinRandomObject(t, acc2, []slabs.SlabSlice{sharedSlab.Slice(0, 100)})
+
+	// create an object on acc3 referencing only slab2
+	obj2 := store.pinRandomObject(t, acc3, []slabs.SlabSlice{slab2.Slice(0, 100)})
+
+	assertObjectAccounts := func(objectKey types.Hash256, offset, limit int, expected []proto.Account) {
+		t.Helper()
+		objectAccounts, err := store.ObjectAccounts(objectKey, offset, limit)
+		if err != nil {
+			t.Fatal(err)
+		} else if len(objectAccounts) != len(expected) {
+			t.Fatalf("expected %d accounts, got %d", len(expected), len(objectAccounts))
+		}
+		for i, oa := range objectAccounts {
+			if oa.AccountKey != expected[i] {
+				t.Fatalf("expected account %v, got %v", expected[i], oa.AccountKey)
+			} else if oa.ConnectKey != connectKeys[oa.AccountKey] {
+				t.Fatalf("expected connect key %q, got %q", connectKeys[oa.AccountKey], oa.ConnectKey)
+			}
+		}
+	}
+
+	assertObjectAccounts(obj1.ID(), 0, 10, []proto.Account{acc1, acc2})
+	assertObjectAccounts(obj1.ID(), 0, 1, []proto.Account{acc1})
+	assertObjectAccounts(obj1.ID(), 1, 1, []proto.Account{acc2})
+	assertObjectAccounts(obj1.ID(), 2, 1, nil)
+	assertObjectAccounts(obj2.ID(), 0, 10, []proto.Account{acc3})
+
+	if _, err := store.ObjectAccounts(frand.Entropy256(), 0, 10); !errors.Is(err, slabs.ErrObjectNotFound) {
+		t.Fatalf("expected %v, got %v", slabs.ErrObjectNotFound, err)
+	}
+
+	// blocked objects stay pinned, so their accounts are still returned
+	if err := store.BlockObject(obj1.ID(), "tos violation", nil); err != nil {
+		t.Fatal(err)
+	}
+	assertObjectAccounts(obj1.ID(), 0, 10, []proto.Account{acc1, acc2})
+}
+
+func TestPinnedObjectSlabs(t *testing.T) {
+	store := initPostgres(t, zap.NewNop())
+
+	acc := proto.Account{1}
+	store.addTestAccount(t, types.PublicKey(acc))
+	hk := store.addTestHost(t)
+	store.addTestContract(t, hk)
+
+	obj := store.pinTestObject(t, acc, hk)
+	key := obj.ID()
+	want, err := store.ObjectSlabs(acc, key, 0, 10)
+	if err != nil {
+		t.Fatal(err)
+	} else if got, err := store.PinnedObjectSlabs(key); err != nil {
+		t.Fatal(err)
+	} else if !reflect.DeepEqual(got, want) {
+		t.Fatalf("expected slabs %+v, got %+v", want, got)
+	}
+
+	// blocked objects are still served
+	if err := store.BlockObject(key, "dmca", nil); err != nil {
+		t.Fatal(err)
+	} else if got, err := store.PinnedObjectSlabs(key); err != nil {
+		t.Fatal(err)
+	} else if !reflect.DeepEqual(got, want) {
+		t.Fatalf("expected slabs %+v, got %+v", want, got)
+	}
+
+	// unpinned keys are not found
+	if _, err := store.PinnedObjectSlabs(frand.Entropy256()); !errors.Is(err, slabs.ErrObjectNotFound) {
+		t.Fatalf("expected ErrObjectNotFound, got %v", err)
+	}
+
+	// space pins are found too
+	spaceKey := store.addTestSpace(t, acc).PublicKey()
+	spaceObj := store.pinTestObject(t, acc, hk)
+	if err := store.PinSpaceObject(acc, spaceKey, spaceObj.PinRequest()); err != nil {
+		t.Fatal(err)
+	}
+	spaceWant, err := store.SpaceObject(acc, spaceKey, spaceObj.ID())
+	if err != nil {
+		t.Fatal(err)
+	} else if err := store.DeleteObject(acc, spaceObj.ID()); err != nil {
+		t.Fatal(err)
+	} else if got, err := store.PinnedObjectSlabs(spaceObj.ID()); err != nil {
+		t.Fatal(err)
+	} else if !reflect.DeepEqual(got, spaceWant.Slabs) {
+		t.Fatalf("expected slabs %+v, got %+v", spaceWant.Slabs, got)
+	}
+}
+
+func TestSpaceObjectLookups(t *testing.T) {
+	store := initPostgres(t, zap.NewNop())
+	owner, writer := proto.Account{1}, proto.Account{2}
+	ownerConnectKey, _ := store.addTestAppConnectKey(t)
+	writerConnectKey, _ := store.addTestAppConnectKey(t)
+	store.addTestAccountForKey(t, ownerConnectKey, types.PublicKey(owner))
+	store.addTestAccountForKey(t, writerConnectKey, types.PublicKey(writer))
+	spaceKeys := []types.PublicKey{
+		store.addTestSpace(t, owner).PublicKey(),
+		store.addTestSpace(t, owner).PublicKey(),
+	}
+	for _, key := range spaceKeys {
+		if err := store.InviteSpaceMember(testSpaceInvitation(owner, writer, key, spaces.Write)); err != nil {
+			t.Fatal(err)
+		} else if err := store.AcceptSpaceInvitation(writer, key, frand.Bytes(72)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	hk := store.addTestHost(t)
+	store.addTestContract(t, hk)
+	params := slabs.SlabPinParams{
+		EncryptionKey: frand.Entropy256(),
+		MinShards:     1,
+		Sectors:       []slabs.PinnedSector{{Root: frand.Entropy256(), HostKey: hk}},
+	}
+	if _, err := store.PinSlabs(writer, time.Time{}, params); err != nil {
+		t.Fatal(err)
+	}
+	obj := store.pinRandomObject(t, writer, []slabs.SlabSlice{params.Slice(0, 100), params.Slice(100, 100)})
+	for _, key := range spaceKeys {
+		if err := store.PinSpaceObject(writer, key, obj.PinRequest()); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	assertLookups := func(expected []slabs.ObjectAccount) {
+		t.Helper()
+		if got, err := store.ObjectAccounts(obj.ID(), 0, 10); err != nil {
+			t.Fatal(err)
+		} else if !slices.Equal(got, expected) {
+			t.Fatalf("object accounts: got %+v, want %+v", got, expected)
+		}
+		objects, err := store.ObjectsForSlab(params.Digest())
+		if err != nil {
+			t.Fatal(err)
+		} else if len(objects) != len(expected) {
+			t.Fatalf("expected %d slab objects, got %+v", len(expected), objects)
+		}
+		want := make(map[slabs.SlabObject]bool)
+		for _, account := range expected {
+			want[slabs.SlabObject{Account: account.AccountKey, ObjectID: obj.ID(), SpaceKey: account.SpaceKey}] = true
+		}
+		for _, object := range objects {
+			if !want[object] {
+				t.Fatalf("unexpected or duplicate slab object: %+v", object)
+			}
+			delete(want, object)
+		}
+	}
+	expected := []slabs.ObjectAccount{
+		{AccountKey: writer, ConnectKey: writerConnectKey},
+		{AccountKey: owner, ConnectKey: ownerConnectKey, SpaceKey: spaceKeys[0]},
+		{AccountKey: owner, ConnectKey: ownerConnectKey, SpaceKey: spaceKeys[1]},
+	}
+	assertLookups(expected)
+	for _, page := range []struct{ offset, limit int }{{0, 1}, {0, 2}, {1, 2}, {3, 1}} {
+		got, err := store.ObjectAccounts(obj.ID(), page.offset, page.limit)
+		if err != nil {
+			t.Fatal(err)
+		} else if want := expected[page.offset:min(page.offset+page.limit, len(expected))]; !slices.Equal(got, want) {
+			t.Fatalf("object accounts at offset %d, limit %d: got %+v, want %+v", page.offset, page.limit, got, want)
+		}
+	}
+	if err := store.BlockObject(obj.ID(), "tos violation", nil); err != nil {
+		t.Fatal(err)
+	}
+	assertLookups(expected)
+	if err := store.DeleteObject(writer, obj.ID()); err != nil {
+		t.Fatal(err)
+	}
+	assertLookups(expected[1:])
+	if err := store.DeleteSpaceObject(owner, spaceKeys[0], obj.ID()); err != nil {
+		t.Fatal(err)
+	}
+	assertLookups(expected[2:])
+	if err := store.DeleteSpaceObject(owner, spaceKeys[1], obj.ID()); err != nil {
+		t.Fatal(err)
+	} else if _, err := store.ObjectAccounts(obj.ID(), 0, 10); !errors.Is(err, slabs.ErrObjectNotFound) {
+		t.Fatalf("expected %v, got %v", slabs.ErrObjectNotFound, err)
+	} else if objects, err := store.ObjectsForSlab(params.Digest()); err != nil || len(objects) != 0 {
+		t.Fatalf("expected no slab objects, got %+v, %v", objects, err)
 	}
 }
 
